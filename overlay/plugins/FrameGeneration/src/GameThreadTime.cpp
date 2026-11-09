@@ -47,6 +47,17 @@ namespace gtt
 
 			std::int64_t lastBoundary = 0;
 			std::uint64_t lastCycles = 0;
+
+			// Phases between our Present calls, from points the hooks mark: 0 our Present returned to the
+			// game, 1 the first world-pass hook, 2 the end of imagespace; the next FrameBoundary closes it.
+			// Only frames that passed all three in order count (menus and loading screens skip some).
+			std::array<std::int64_t, 3> pointQpc{};
+			std::array<std::uint64_t, 3> pointCycles{};
+			std::array<bool, 3> pointSeen{};
+			std::array<std::int64_t, 3> phaseTicks{};
+			std::array<std::uint64_t, 3> phaseCycles{};
+			std::array<std::int64_t, 3> phaseMax{};
+			std::uint64_t phaseFrames = 0;
 		};
 
 		State& S() noexcept
@@ -54,6 +65,8 @@ namespace gtt
 			static State state;
 			return state;
 		}
+
+		thread_local bool ignoredThread = false;
 
 		std::int64_t Qpc() noexcept
 		{
@@ -72,12 +85,12 @@ namespace gtt
 
 		constexpr std::size_t Index(Cat a_cat) noexcept { return static_cast<std::size_t>(a_cat); }
 
-		bool IsWait(Cat a_cat) noexcept { return a_cat == Cat::kFfxPresent || a_cat == Cat::kWait; }
+		bool IsWait(Cat a_cat) noexcept { return a_cat == Cat::kFfxPresent || a_cat == Cat::kWait || a_cat == Cat::kDisplayWait; }
 
 		bool Enter(Cat a_cat) noexcept
 		{
 			auto& s = S();
-			if (!s.active)
+			if (!s.active || ignoredThread)
 				return false;
 			if (GetCurrentThreadId() != s.thread) {
 				++s.offThread;
@@ -145,8 +158,12 @@ namespace gtt
 			const double ffx = perFrame(Cat::kFfxPresent);
 			const double ffxBusy = cyclesMs(s.ffxCycles);
 			const double waits = perFrame(Cat::kWait);
-			const double waitsBusy = cyclesMs(s.waitCycles);
-			const double rest = (std::max)(0.0, frameMs - work - ffx - waits);
+			const double waitsBusy = cyclesMs(s.waitCycles);  // includes the display-thread waits (a sleep)
+			// Second-GPU mode: FFX's Present runs on the display thread; the game thread only waits when it is
+			// more frames ahead of it than there are slots.
+			const double displayWait = perFrame(Cat::kDisplayWait);
+			const bool displayThread = s.calls[Index(Cat::kDisplayWait)] > 0;
+			const double rest = (std::max)(0.0, frameMs - work - ffx - waits - displayWait);
 			// Our work is CPU time; what the thread ran beyond that, FFX's Present and our waits is the rest's.
 			const double restBusy = std::clamp(busyMs - work - ffxBusy - waitsBusy, 0.0, rest);
 			const std::uint64_t hookCalls = s.calls[Index(Cat::kPostDisplay)] + s.calls[Index(Cat::kWorldHooks)] +
@@ -154,20 +171,72 @@ namespace gtt
 
 			REX::INFO("[FG-GPU1] game thread: {:.2f} ms/frame (max {:.1f}), busy {:.2f} | MGPU Scaling work {:.2f} ms: Present {:.2f}, "
 					  "PostDisplay {:.2f}, world hooks {:.2f}, upscaler hooks {:.2f} | MGPU Scaling waiting {:.2f} ms: FFX Present "
-					  "{:.2f} (busy {:.2f}), fence/latency/limiter waits {:.2f} | the rest {:.2f} ms (busy {:.2f}, waiting {:.2f}): the "
+					  "{:.2f} (busy {:.2f}), {}fence/latency/limiter waits {:.2f} | the rest {:.2f} ms (busy {:.2f}, waiting {:.2f}): the "
 					  "game, other plugins, the D3D11 driver | {} frames, {:.1f} hook calls/frame{}{}",
 				frameMs, static_cast<double>(s.maxFrameTicks) * qpcMs, busyMs, work, present, postDisplay, world, upscaler,
-				ffx + waits, ffx, ffxBusy, waits, rest, restBusy, rest - restBusy, s.frames, static_cast<double>(hookCalls) / frames,
+				ffx + waits + displayWait, ffx, ffxBusy,
+				displayThread ? std::format("waiting for the display thread {:.2f}, ", displayWait) : std::string(), waits, rest,
+				restBusy, rest - restBusy, s.frames, static_cast<double>(hookCalls) / frames,
 				s.offThread ? std::format(" | {} calls off the game thread (not timed)", s.offThread) : std::string(),
 				busyMs > frameMs * 1.05 ? " | busy > frame: the cycle clock is not the TSC here, ignore busy" : "");
+
+			// Where in the frame the game thread spends its time, ours included (2026-11-09: some sessions sit at
+			// half the frame cap with the thread idle half the time; this shows in which part it waits).
+			if (s.phaseFrames) {
+				const double phaseFrames = static_cast<double>(s.phaseFrames);
+				const auto wall = [&](size_t a_phase) { return static_cast<double>(s.phaseTicks[a_phase]) * qpcMs / phaseFrames; };
+				const auto busy = [&](size_t a_phase) {
+					return tscHz > 0.0 ? static_cast<double>(s.phaseCycles[a_phase]) * 1000.0 / tscHz / phaseFrames : 0.0;
+				};
+				const auto most = [&](size_t a_phase) { return static_cast<double>(s.phaseMax[a_phase]) * qpcMs; };
+				REX::INFO("[FG-GPU1] game thread phases: our Present returns -> first world-pass hook {:.2f} ms (busy {:.2f}, max {:.1f}) "
+						  "| -> end of imagespace {:.2f} (busy {:.2f}, max {:.1f}) | -> next Present: UI, other plugins' Present hooks "
+						  "(HighFPSPhysicsFix's limiter) {:.2f} (busy {:.2f}, max {:.1f}) | {} of {} frames",
+					wall(0), busy(0), most(0), wall(1), busy(1), most(1), wall(2), busy(2), most(2), s.phaseFrames, s.frames);
+			}
 			if (s.overflow)
 				REX::WARN("[FG-GPU1] game thread timing: {} scopes nested deeper than {} were not timed", s.overflow, kMaxDepth);
 		}
 	}
 
+	void IgnoreThisThread() noexcept
+	{
+		ignoredThread = true;
+	}
+
+	namespace
+	{
+		void RecordPoint(size_t a_point) noexcept
+		{
+			auto& s = S();
+			if (!s.active || ignoredThread || GetCurrentThreadId() != s.thread)
+				return;
+			// Each point once per frame, in order: a later point needs the earlier ones.
+			if (s.pointSeen[a_point] || (a_point > 0 && !s.pointSeen[a_point - 1]))
+				return;
+			s.pointQpc[a_point] = Qpc();
+			s.pointCycles[a_point] = ThreadCycles();
+			s.pointSeen[a_point] = true;
+		}
+	}
+
+	void PresentReturns() noexcept
+	{
+		auto& s = S();
+		s.pointSeen = {};
+		RecordPoint(0);
+	}
+
+	void At(Point a_point) noexcept
+	{
+		RecordPoint(static_cast<size_t>(a_point));
+	}
+
 	void FrameBoundary() noexcept
 	{
 		auto& s = S();
+		if (ignoredThread)
+			return;
 		const DWORD thread = GetCurrentThreadId();
 		if (!s.active) {
 			LARGE_INTEGER frequency;
@@ -197,6 +266,19 @@ namespace gtt
 		s.lastBoundary = now;
 		s.lastCycles = cycles;
 
+		if (s.pointSeen[0] && s.pointSeen[1] && s.pointSeen[2]) {
+			const std::array<std::int64_t, 4> qpc{ s.pointQpc[0], s.pointQpc[1], s.pointQpc[2], now };
+			const std::array<std::uint64_t, 4> cyc{ s.pointCycles[0], s.pointCycles[1], s.pointCycles[2], cycles };
+			for (size_t phase = 0; phase < 3; ++phase) {
+				const std::int64_t ticks = qpc[phase + 1] - qpc[phase];
+				s.phaseTicks[phase] += ticks;
+				s.phaseCycles[phase] += cyc[phase + 1] - cyc[phase];
+				s.phaseMax[phase] = (std::max)(s.phaseMax[phase], ticks);
+			}
+			++s.phaseFrames;
+		}
+		s.pointSeen = {};
+
 		if (now - s.windowQpc >= 10 * s.frequency) {
 			Log(s, now);
 			s.ticks = {};
@@ -209,6 +291,10 @@ namespace gtt
 			s.frames = 0;
 			s.offThread = 0;
 			s.overflow = 0;
+			s.phaseTicks = {};
+			s.phaseCycles = {};
+			s.phaseMax = {};
+			s.phaseFrames = 0;
 			s.windowQpc = now;
 			s.windowTsc = __rdtsc();
 		}

@@ -17,7 +17,10 @@
 //
 // Frames Upscaling.dll renders natively (menus, before this is ready) are copied to the back
 // buffer as they are, without frame generation: the depth and motion-vector lanes are sized for
-// the render resolution. Everything runs on the game's render thread.
+// the render resolution. BeginFrame and ReadyFor run on the game's render thread; Submit and
+// everything at Present on the thread that does the display GPU's work: the render thread, or the
+// display thread in second-GPU mode (DisplayThread.h), in frame order. A slot's parameters are handed
+// over with the frame (the display side finished the slot's previous frame before BeginFrame reuses it).
 //
 // Display format: the game renders RGBA8, but the swap chain can be another format, because an
 // add-on such as ReShade's AutoHDR switches it to R10G10B10A2 (HDR10) or R16G16B16A16_FLOAT
@@ -35,6 +38,7 @@
 #include <winrt/base.h>
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 
 #include "FrameSlots.h"
@@ -83,7 +87,7 @@ public:
 	[[nodiscard]] bool OwnsPresent() const noexcept { return planned || converting; }
 	[[nodiscard]] DXGI_FORMAT DisplayFormat() const noexcept { return displayFormat; }
 	// Frames can be upscaled: planned, lanes bound, nothing has failed.
-	[[nodiscard]] bool Ready() const noexcept { return planned && bound && !failed; }
+	[[nodiscard]] bool Ready() const noexcept { return planned && bound && !failed.load(std::memory_order_relaxed); }
 	[[nodiscard]] UINT RenderWidth() const noexcept { return renderWidth; }
 	[[nodiscard]] UINT RenderHeight() const noexcept { return renderHeight; }
 
@@ -99,10 +103,13 @@ public:
 	bool BindLanes(int a_sceneLane, int a_depthLane, int a_motionLane);
 	void Fail(const char* a_reason);
 
-	// PostDisplay of a frame the render GPU drew for upscaling, after its scene lane was sent.
-	// Queues the upscale as soon as the three lanes' reads are queued.
+	// PostDisplay of a frame the render GPU drew for upscaling, after its scene lane was sent (game
+	// thread): records the frame's jitter, sharpness and camera. Submit queues the upscale.
 	void BeginFrame(UINT a_slot, float a_jitterX, float a_jitterY, float a_sharpness);
-	// Present, after the bridge's Unpack: queues the upscale if BeginFrame could not yet. True when
+	// Right after BeginFrame (DX12SwapChain::StartUpscale, on the thread that does the display GPU's
+	// work): queues the upscale if the three lanes' reads are queued already; FinishSubmit retries.
+	void Submit(UINT a_slot);
+	// Present, after the bridge's Unpack: queues the upscale if Submit could not yet. True when
 	// the frame was upscaled.
 	bool FinishSubmit(UINT a_slot);
 	// On the frame's direct list: the composite (a_upscaled) or a copy of the finished frame into
@@ -134,6 +141,7 @@ private:
 		float cameraNear = 0.0f;
 		float cameraFar = 0.0f;
 		float fovY = 1.0f;
+		LARGE_INTEGER qpc{};  // when BeginFrame ran: FSR's frame time is measured between these
 	};
 
 	// Reads the upscaler's settings and checks what upscaling here needs; sets the render size.
@@ -155,7 +163,7 @@ private:
 	bool planned = false;
 	bool converting = false;
 	bool bound = false;
-	bool failed = false;
+	std::atomic<bool> failed{ false };  // set by the display side, read by the game thread too (Ready, ReadyFor)
 	DXGI_FORMAT displayFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
 
 	// Single-GPU conversion: the game's finished frames on the same device, bound by SetLocalFrames.

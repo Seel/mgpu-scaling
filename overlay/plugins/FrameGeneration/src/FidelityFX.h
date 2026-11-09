@@ -101,12 +101,47 @@ public:
 		float jitterY = 0.0f;
 	};
 
+	// Everything Present reads about one game frame. The game state part (camera, jitter, dynamic
+	// resolution, the moment of the frame) is captured on the game thread at its Present
+	// (CaptureGameState), because in second-GPU mode FFX is driven from the display thread a frame or
+	// two later, while the game already changes that state for the next frame.
+	struct FrameInputs
+	{
+		UINT slot = 0;
+		ID3D12GraphicsCommandList* commandList = nullptr;  // the frame's direct list (prepare dispatch)
+		ID3D12Resource* backBuffer = nullptr;              // the composed frame (bSendHudlessFrame = 0 stand-in)
+		bool useFrameGeneration = false;
+		bool sendHudlessFrame = true;  // settings.sendHudlessFrame when the frame was presented
+		bool hasOverride = false;
+		FrameOverride frameOverride{};
+
+		// Game state at the frame's Present.
+		LARGE_INTEGER qpc{};  // frame time is measured between these
+		uint32_t screenWidth = 0;
+		uint32_t screenHeight = 0;
+		float offsetX = 0.0f;  // the game's jitter
+		float offsetY = 0.0f;
+		float dynamicWidthRatio = 1.0f;
+		float dynamicHeightRatio = 1.0f;
+		float cameraNear = 0.0f;
+		float cameraFar = 0.0f;
+		float cameraPosition[3]{};
+		float cameraUp[3]{};  // unit vectors
+		float cameraRight[3]{};
+		float cameraForward[3]{};
+		float fovY = 1.0f;
+	};
+	// Fills a_inputs' game-state part from the live game (game thread only).
+	static void CaptureGameState(FrameInputs& a_inputs);
+
 	void LoadFFX();
 	// Creates the FFX frame-generation swap chain and the frame generation context. With the SDK
 	// 2.4 runtime a creation failure falls back to SDK 1.1.4 once, so the game still starts.
 	void CreateSwapChain(IDXGIFactory5* a_dxgiFactory, DXGI_SWAP_CHAIN_DESC1* a_desc, HWND a_window,
 		ID3D12CommandQueue* a_queue, IDXGISwapChain4** a_swapChain);
-	void Present(bool a_useFrameGeneration, const FrameOverride* a_override = nullptr);
+	// Configures frame generation for the frame and records its prepare dispatch on a_inputs.commandList.
+	// Called by one thread at a time, in frame order (the render thread, or the display thread).
+	void Present(const FrameInputs& a_inputs);
 
 	// FSR 4.x upscaler on a_device for a_render -> a_display. Only the SDK 2.4 runtime, and only an
 	// FSR 4 provider: false (logged) when the runtime, GPU or driver does not offer one.

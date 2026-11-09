@@ -10,6 +10,7 @@
 #include "GameThreadTime.h"
 #include "SecondaryUpscale.h"
 #include "Streamline.h"
+#include "SystemCheck.h"
 #include "UICompositor.h"
 #include "UITiles.h"
 #include "Upscaling.h"
@@ -111,8 +112,102 @@ void DX12SwapChain::TransferEarlyLanes(CrossAdapterBridge::LaneTiming a_timing)
 
 	// bEarlyUnpack: queue the display GPU's read of these lanes now too, so it starts as soon as
 	// they land instead of when Present is called. Present then reads only the finished frame.
-	if (upscaling->settings.earlyUnpack && bridge->IsAsyncUnpack())
-		bridge->UnpackGroup(frameIndex, a_timing);
+	// With the display thread it queues the read, in turn with everything else for the display GPU.
+	if (upscaling->settings.earlyUnpack && bridge->IsAsyncUnpack()) {
+		const UINT64 frame = bridge->SlotFrame(frameIndex);
+		if (displayThread.Running()) {
+			DisplayThread::Work work;
+			work.kind = DisplayThread::Kind::kEarlyUnpack;
+			work.slot = frameIndex;
+			work.bridgeFrame = frame;
+			work.timing = a_timing;
+			displayThread.Push(work);
+		} else {
+			bridge->UnpackGroup(frameIndex, frame, a_timing);
+		}
+	}
+}
+
+void DX12SwapChain::StartUpscale(UINT a_slot)
+{
+	if (displayThread.Running()) {
+		DisplayThread::Work work;
+		work.kind = DisplayThread::Kind::kUpscale;
+		work.slot = a_slot;
+		displayThread.Push(work);
+	} else {
+		SecondaryUpscale::GetSingleton()->Submit(a_slot);
+	}
+}
+
+void DX12SwapChain::RunDisplayWork(DisplayThread::Work& a_work)
+{
+	auto bridge = CrossAdapterBridge::GetSingleton();
+	switch (a_work.kind) {
+	case DisplayThread::Kind::kEarlyUnpack:
+		{
+			const auto bridgeLock = bridge->LockFrame();  // ReleaseDirectCopyForExit waits for this
+			bridge->UnpackGroup(a_work.slot, a_work.bridgeFrame, a_work.timing);
+			break;
+		}
+	case DisplayThread::Kind::kUpscale:
+		// Reads only the lanes' mirrors, which stay until the process ends: no lock.
+		SecondaryUpscale::GetSingleton()->Submit(a_work.slot);
+		break;
+	case DisplayThread::Kind::kFrame:
+		PresentDisplaySide(a_work.packet);
+		break;
+	}
+}
+
+namespace
+{
+	// CrossAdapterBridge's exit callback (bDirectGPUCopy): the display thread ends before the VRAM blocks go.
+	void StopDisplayThreadForExit() noexcept
+	{
+		DX12SwapChain::GetSingleton()->displayThread.Stop(1000);
+	}
+}
+
+void DX12SwapChain::StartDisplayThread()
+{
+	auto upscaling = Upscaling::GetSingleton();
+	if (displayThreadChecked || !upscaling->setupBuffers)
+		return;  // after setup: the lanes and FSR 4.1's bindings are created by then, never again
+	displayThreadChecked = true;
+	// Single-GPU mode presents from the game thread (its display side shares the game's GPU and the D3D12
+	// device with the interop), and so do DLSS-G and XeSS-FG.
+	if (!secondaryGPU)
+		return;
+	if (!upscaling->settings.displayThread) {
+		REX::INFO("[FG-GPU1] no display thread: bDisplayThread = 0 in MGPUScaling.ini (test switch); FFX's Present runs on "
+				  "the game thread");
+		return;
+	}
+
+	auto bridge = CrossAdapterBridge::GetSingleton();
+	const char* why = nullptr;
+	if (!bridge->IsActive())
+		why = "the cross-adapter transport is down";
+	else if (upscaling->activeFrameGenType != Upscaling::FrameGenType::kFSR3)
+		why = "it needs FSR3 frame generation (iFrameGenType = 0)";
+	else if (frameSlots < 2 || !swapChain)
+		why = "the swap chain is not set up";
+	if (why) {
+		REX::WARN("[FG-GPU1] no display thread: {}; frames are presented from the game thread", why);
+		return;
+	}
+
+	// Frames in flight on the display side: one less than the slots, so a slot is free again before
+	// the game thread starts the frame that reuses it.
+	if (!displayThread.Start(frameSlots - 1))
+		return;
+	bridge->SetDisplayThread(true);
+	// At process exit the display thread finishes and ends before Windows stops the other threads (and,
+	// with bDirectGPUCopy, before the VRAM blocks are released).
+	bridge->SetExitCallback(&StopDisplayThreadForExit);
+	if (!bridge->HookProcessExit())
+		REX::INFO("[FG-GPU1] display thread: no process-exit hook on this Windows build; Windows ends it with the game");
 }
 
 void DX12SwapChain::CreateSwapChain(IDXGIFactory5* a_dxgiFactory, DXGI_SWAP_CHAIN_DESC a_swapChainDesc)
@@ -187,6 +282,9 @@ void DX12SwapChain::CreateSwapChain(IDXGIFactory5* a_dxgiFactory, DXGI_SWAP_CHAI
 			swapChainDesc.Height, displayFormat);
 
 	swapChainProxy = new DXGISwapChainProxy(swapChain);
+
+	// The two GPUs whose VRAM the 10 s "system:" line reports (the same one in single-GPU mode).
+	syscheck::SetDevices(GetInteropDevice(), d3d12Device.get(), a_swapChainDesc.OutputWindow);
 }
 
 void DX12SwapChain::CreateSwapChainFSR3(IDXGIFactory5* a_dxgiFactory, DXGI_SWAP_CHAIN_DESC a_swapChainDesc)
@@ -353,12 +451,27 @@ HRESULT DX12SwapChain::GetBuffer(void** ppSurface)
 
 HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 {
+	// A test present shows nothing and is not a frame: FFX's swap chain does not count it either, so
+	// handling it as one would put the display thread's slot count out of step with FFX's buffers. The
+	// game was never told about occlusion through this proxy (it always got S_OK).
+	if (Flags & DXGI_PRESENT_TEST)
+		return S_OK;
+
 	// The game thread's frame ends here (plans/CPU-BOUND.md): time it, then this call as our work.
 	gtt::FrameBoundary();
+	syscheck::Frame();
 	const gtt::Scope presentTiming(gtt::Cat::kPresent);
 
-	// The whole frame's use of the bridge: ReleaseDirectCopyForExit (process exit, any thread) waits for it.
-	const auto bridgeLock = CrossAdapterBridge::GetSingleton()->LockFrame();
+	// Second-GPU mode: the display thread takes over from the first frame after setup on.
+	StartDisplayThread();
+	const bool threaded = displayThread.Running();
+
+	// The frame's use of the bridge: ReleaseDirectCopyForExit (process exit, any thread) waits for it.
+	// Without the display thread that is the whole Present; with it only side A's Transfer below (the
+	// display thread takes it around side B's unpack), so the two threads rarely meet on it.
+	auto bridgeLock = CrossAdapterBridge::GetSingleton()->LockFrame();
+	if (threaded)
+		bridgeLock.unlock();
 	auto upscalingForUI = Upscaling::GetSingleton();
 
 	// UI tiles, measurement only (plans/UI-TILES.md part 2 step 1): on frames upscaled on the display
@@ -412,42 +525,223 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 		}
 	}
 
+	// The frame as the display side gets it: everything it reads of the game's state is taken now.
+	FramePacket packet{};
+	packet.slot = frameIndex;
+	packet.crossAdapter = crossAdapter;
+
 	// Wait for D3D11 to finish
 	DX::ThrowIfFailed(d3d11Context->Signal(d3d11Fence.get(), ++fenceValue));
+	packet.d3d11FenceValue = fenceValue;
+	// With the display thread the game thread goes straight on to record the next frame: hand this one's
+	// commands (and the signal the render GPU's copy waits for) to the GPU now.
+	if (threaded)
+		d3d11Context->Flush();
 	if (crossAdapter) {
 		// Render-GPU copy queue waits for D3D11 and copies every lane into the cross-adapter
-		// heap, lane by lane. Then either our copy queue unpacks each lane as it lands and
-		// the direct queue waits for that (async), or the direct queue waits for the whole
-		// transfer and unpacks itself below (serialised).
-		if (SUCCEEDED(bridge->Transfer(d3d12Fence.get(), fenceValue, frameIndex))) {
-			if (bridge->IsAsyncUnpack())
-				bridge->Unpack(frameIndex, finalFrameLane, swapChainBuffers[frameIndex].get(), commandQueue.get());
-			else
-				bridge->WaitTransfer(commandQueue.get());
-		}
-	} else if (!secondaryGPU) {
-		DX::ThrowIfFailed(commandQueue->Wait(d3d12Fence.get(), fenceValue));
+		// heap, lane by lane. The display side then unpacks them (PresentDisplaySide).
+		if (threaded)
+			bridgeLock.lock();
+		packet.transferred = SUCCEEDED(bridge->Transfer(d3d12Fence.get(), fenceValue, frameIndex));
+		packet.bridgeFrame = bridge->SlotFrame(frameIndex);
+		if (threaded)
+			bridgeLock.unlock();
 	}
 
-	// New frame, reset
-	DX::ThrowIfFailed(commandAllocators[frameIndex]->Reset());
-	DX::ThrowIfFailed(commandLists[frameIndex]->Reset(commandAllocators[frameIndex].get(), nullptr));
+	auto upscaling = Upscaling::GetSingleton();
+	upscaling->ReloadSettingsIfNeeded();
+
+	bool useFrameGenerationThisFrame = false;
+	if (auto main = RE::Main::GetSingleton()) {
+		if (auto ui = RE::UI::GetSingleton()) {
+			bool menuBlock = upscaling->settings.disableInMenus && main->inMenuMode;
+			useFrameGenerationThisFrame = upscaling->settings.frameGenerationMode && main->gameActive && !menuBlock && !ui->movementToDirectionalCount;
+		}
+	}
+	packet.wantFrameGeneration = useFrameGenerationThisFrame;
+	packet.frameUpscaled = upscaling->frameUpscaled[frameIndex];
+	packet.upscaleJitterX = upscaling->externalFrame.jitterX;
+	packet.upscaleJitterY = upscaling->externalFrame.jitterY;
+	packet.ffx.sendHudlessFrame = upscaling->settings.sendHudlessFrame;
+	if (upscaling->activeFrameGenType == Upscaling::FrameGenType::kFSR3)
+		FidelityFX::CaptureGameState(packet.ffx);
+
+	// Fix FPS cap being e.g. 55 instead of 60
+	if (!upscaling->highFPSPhysicsFixLoaded && SyncInterval > 0)
+		SyncInterval = 1;
+	packet.syncInterval = SyncInterval;
+	packet.flags = Flags;
+
+	// The upscaler reports the next frame before it renders it.
+	upscaling->frameUpscaled[frameIndex] = false;
+	upscaling->externalFrame.valid = false;
+	upscaling->externalFrame.captured = false;
+
+	bool handedOver = false;
+	if (threaded) {
+		// What the frame limiter below needs to know, as the display side will decide it.
+		auto secondaryUpscale = SecondaryUpscale::GetSingleton();
+		const bool upscaleLanes = crossAdapter && secondaryUpscale->HasFinalMirror() && secondaryUpscale->Planned();
+		useFrameGenerationThisFrame = useFrameGenerationThisFrame && (!upscaleLanes || packet.frameUpscaled) &&
+		                              !bridge->DirectCopyTripped() && FidelityFX::GetSingleton()->hudlessFormatKnown;
+
+		const gtt::Scope waitTiming(gtt::Cat::kDisplayWait);
+		handedOver = displayThread.PushFrame(packet);
+	}
+	// Refused by a display thread that is stopping but not gone yet (process exit from another thread,
+	// with the thread stuck): it may still be inside FFX's Present, so this thread must not present too.
+	// The frame is dropped; the process is ending.
+	bool dropped = false;
+	if (threaded && !handedOver && displayThread.Alive()) {
+		dropped = true;
+		static bool loggedOnce = false;
+		if (!loggedOnce) {
+			REX::WARN("[FG-GPU1] display thread: stopping but still busy; frames are dropped until it has ended");
+			loggedOnce = true;
+		}
+	}
+	if (!handedOver && !dropped)
+		useFrameGenerationThisFrame = PresentDisplaySide(packet);
+
+	// Diagnostics: the swap chain counts every Present, including the frames FSR3 inserts,
+	// so this is the only place that shows whether frame generation actually doubles.
+	{
+		++statGameFrames;
+
+		static LARGE_INTEGER frequency = []() {
+			LARGE_INTEGER f;
+			QueryPerformanceFrequency(&f);
+			return f;
+		}();
+
+		LARGE_INTEGER now{};
+		QueryPerformanceCounter(&now);
+		if (!statPresentStart.QuadPart)
+			statPresentStart = now;
+
+		const double elapsedMs = static_cast<double>(now.QuadPart - statPresentStart.QuadPart) * 1000.0 /
+		                         static_cast<double>(frequency.QuadPart);
+		if (elapsedMs >= 10000.0) {
+			const double gameFps = static_cast<double>(statGameFrames) * 1000.0 / elapsedMs;
+			const double presentedFps = static_cast<double>(statPresentedFrames.exchange(0)) * 1000.0 / elapsedMs;
+			REX::INFO("[FG-GPU1] presented {:.1f} fps | game {:.1f} fps | generated {:.0f}%", presentedFps, gameFps,
+				presentedFps > 0.0 ? (presentedFps - gameFps) / presentedFps * 100.0 : 0.0);
+			if (const auto gpu = renderGpuTimer.TakeSummary(); !gpu.empty())
+				REX::INFO("[FG-GPU1] render GPU: {}", gpu);
+			statGameFrames = 0;
+			statPresentStart = now;
+		}
+	}
+
+	// Update the frame index. Handed to the display thread: the next slot in turn (FFX's Present for this
+	// frame may not have run yet; the display side checks the two agree).
+	if (handedOver || dropped)
+		frameIndex = (frameIndex + 1) % frameSlots;
+	else
+		frameIndex = swapChain->GetCurrentBackBufferIndex();
+
+	// The display side asked to be done here again (an error, or FFX's buffers out of turn): let the
+	// display thread finish what it has, then present from this thread, in FFX's buffer order. Only once it
+	// has ended: until then it may be inside FFX's Present (a stuck one would hang this thread's own too).
+	if (threaded && displayThread.FallbackRequested()) {
+		while (!displayThread.Stop(2000)) {
+		}
+		bridge->SetDisplayThread(false);
+		frameIndex = swapChain->GetCurrentBackBufferIndex();
+		REX::CRITICAL("[FG-GPU1] display thread off for the rest of the session (see above); frames are presented from the "
+					  "game thread");
+	}
+
+	// Before the game's D3D11 work writes the next slot (Reset() below clears it): make the
+	// D3D11 context wait, on the GPU, for the render-GPU copy that last read that slot.
+	if (crossAdapter) {
+		bridge->GateD3D11(frameIndex);
+		bridge->LogStats();
+	}
+
+	// Clear resources
+	upscaling->Reset();
+
+	// Fix game running too fast
+	if (!upscaling->highFPSPhysicsFixLoaded) {
+		const gtt::Scope limiterTiming(gtt::Cat::kWait);
+		upscaling->GameFrameLimiter();
+	}
+
+	// If VSync is disabled and HighFPSPhysicsFix isn't handling pacing, use our limiter.
+	// Skip when HFPF is loaded — it handles pacing correctly including loading screens.
+	if (SyncInterval == 0 && !upscaling->highFPSPhysicsFixLoaded) {
+		const gtt::Scope limiterTiming(gtt::Cat::kWait);
+		upscaling->FrameLimiter(useFrameGenerationThisFrame);
+	}
+
+	// Everything the game records from here on is the next frame.
+	renderGpuTimer.NextFrameStart(d3d11Context.get());
+
+	gtt::PresentReturns();
+	return S_OK;
+}
+
+bool DX12SwapChain::PresentDisplaySide(const FramePacket& a_packet)
+{
+	auto upscaling = Upscaling::GetSingleton();
+	auto bridge = CrossAdapterBridge::GetSingleton();
+	const UINT slot = a_packet.slot;
+	const bool crossAdapter = a_packet.crossAdapter;
+	const bool onDisplayThread = displayThread.OnThisThread();
+
+	// The back buffer FFX hands out now. The game thread put this frame's lanes into `slot`; with the
+	// display thread it counts the slots itself, so check that FFX is where it expects.
+	const UINT bufferIndex = swapChain->GetCurrentBackBufferIndex();
+	ID3D12Resource* backBuffer = swapChainBuffers[bufferIndex < frameSlots ? bufferIndex : slot].get();
+	if (bufferIndex != slot) {
+		static bool loggedOnce = false;
+		if (!loggedOnce) {
+			REX::CRITICAL("[FG-GPU1] the frame in slot {} meets FFX's back buffer {}: FFX did not hand out its buffers in "
+						  "turn{}",
+				slot, bufferIndex, onDisplayThread ? "; the display thread hands back to the game thread" : "");
+			loggedOnce = true;
+		}
+		if (onDisplayThread)
+			displayThread.RequestFallback();
+	}
+
+	if (crossAdapter && a_packet.transferred) {
+		// Either our copy queue unpacks each lane as it lands and the direct queue waits for that (async),
+		// or the direct queue waits for the whole transfer and unpacks itself below (serialised).
+		if (bridge->IsAsyncUnpack()) {
+			// The unpack reads the direct copy's VRAM blocks: ReleaseDirectCopyForExit waits for it. (Inline,
+			// the game thread holds the lock for its whole Present anyway.)
+			const auto bridgeLock = bridge->LockFrame();
+			bridge->Unpack(slot, a_packet.bridgeFrame, finalFrameLane, backBuffer, commandQueue.get());
+		} else {
+			bridge->WaitTransfer(commandQueue.get(), slot);
+		}
+	} else if (!secondaryGPU) {
+		DX::ThrowIfFailed(commandQueue->Wait(d3d12Fence.get(), a_packet.d3d11FenceValue));
+	}
+
+	// New frame, reset. The slot's previous list has normally finished long ago (FFX's wait for a free
+	// back buffer covers it while FFX's buffer and the slot agree); this makes sure even when they do not.
+	if (crossAdapter)
+		bridge->WaitDisplayListDone(slot);
+	DX::ThrowIfFailed(commandAllocators[slot]->Reset());
+	DX::ThrowIfFailed(commandLists[slot]->Reset(commandAllocators[slot].get(), nullptr));
 
 	if (crossAdapter) {
-		bridge->MarkDisplayList(commandLists[frameIndex].get(), frameIndex, CrossAdapterBridge::kMarkListBegin);
+		bridge->MarkDisplayList(commandLists[slot].get(), slot, CrossAdapterBridge::kMarkListBegin);
 		if (!bridge->IsAsyncUnpack()) {
 			// HUD-less colour, depth and motion vectors into their mirrors on this GPU,
 			// the finished frame into the back buffer.
-			bridge->RecordUnpack(commandLists[frameIndex].get(), frameIndex);
+			bridge->RecordUnpack(commandLists[slot].get(), slot);
 			// A mirrored finished frame (upscaling, or a converted swap-chain format) was read by
 			// RecordUnpack; RecordPresent below puts it into the back buffer.
-			if (!bridge->Mirror(finalFrameLane, frameIndex))
-				bridge->RecordUnpackTo(commandLists[frameIndex].get(), finalFrameLane, frameIndex,
-					swapChainBuffers[frameIndex].get(), D3D12_RESOURCE_STATE_PRESENT);
+			if (!bridge->Mirror(finalFrameLane, slot))
+				bridge->RecordUnpackTo(commandLists[slot].get(), finalFrameLane, slot, backBuffer, D3D12_RESOURCE_STATE_PRESENT);
 			// iHalfResDepthMV = 1: full-resolution depth for FSR3 from the half-resolution mirror.
-			bridge->RecordDepthUpsample(commandLists[frameIndex].get(), frameIndex);
+			bridge->RecordDepthUpsample(commandLists[slot].get(), slot);
 		}
-		bridge->MarkDisplayList(commandLists[frameIndex].get(), frameIndex, CrossAdapterBridge::kMarkAfterUnpack);
+		bridge->MarkDisplayList(commandLists[slot].get(), slot, CrossAdapterBridge::kMarkAfterUnpack);
 	}
 
 	// FG-GPU1 FSR 4.1 upscaling on this GPU: the finished frame was unpacked into a mirror. Put its
@@ -458,49 +752,39 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 	const bool upscaleLanes = presentPass && secondaryUpscale->Planned();
 	bool upscaledFrame = false;
 	if (presentPass) {
-		upscaledFrame = upscaleLanes && upscalingForUI->frameUpscaled[frameIndex] && secondaryUpscale->FinishSubmit(frameIndex);
-		secondaryUpscale->RecordPresent(commandLists[frameIndex].get(), frameIndex, upscaledFrame,
-			swapChainBuffers[frameIndex].get());
+		upscaledFrame = upscaleLanes && a_packet.frameUpscaled && secondaryUpscale->FinishSubmit(slot);
+		secondaryUpscale->RecordPresent(commandLists[slot].get(), slot, upscaledFrame, backBuffer);
 	}
 
 	// Transfer frame to swap chain buffer (single-GPU path). Back buffers in another format than the
 	// game's (an HDR add-on such as ReShade's AutoHDR changed them) get it through the conversion
 	// pass; the content stays SDR, frame generation reads its RGBA8 HUD-less copy as before.
 	if (!secondaryGPU && secondaryUpscale->ConvertsLocally()) {
-		secondaryUpscale->RecordLocalConversion(commandLists[frameIndex].get(), frameIndex, swapChainBuffers[frameIndex].get());
+		secondaryUpscale->RecordLocalConversion(commandLists[slot].get(), slot, backBuffer);
 	} else if (!secondaryGPU) {
-		auto srcResource = swapChainBufferWrapped[frameIndex]->resource.get();
-		auto dstResource = swapChainBuffers[frameIndex].get();
+		auto srcResource = swapChainBufferWrapped[slot]->resource.get();
+		auto dstResource = backBuffer;
 
 		D3D12_RESOURCE_BARRIER barriers[2] = {
 			CD3DX12_RESOURCE_BARRIER::Transition(srcResource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
 			CD3DX12_RESOURCE_BARRIER::Transition(dstResource, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST)
 		};
-		commandLists[frameIndex]->ResourceBarrier(2, barriers);
+		commandLists[slot]->ResourceBarrier(2, barriers);
 
-		commandLists[frameIndex]->CopyResource(dstResource, srcResource);
+		commandLists[slot]->CopyResource(dstResource, srcResource);
 
 		D3D12_RESOURCE_BARRIER postBarriers[2] = {
 			CD3DX12_RESOURCE_BARRIER::Transition(srcResource, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
 			CD3DX12_RESOURCE_BARRIER::Transition(dstResource, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)
 		};
-		commandLists[frameIndex]->ResourceBarrier(2, postBarriers);
+		commandLists[slot]->ResourceBarrier(2, postBarriers);
 	}
 
-	auto upscaling = Upscaling::GetSingleton();
-	upscaling->ReloadSettingsIfNeeded();
-
-	bool useFrameGenerationThisFrame = false;
+	bool useFrameGenerationThisFrame = a_packet.wantFrameGeneration;
 	bool isDLSSGFrame = false;
 	bool isXeSSFrame = false;
 	static uint32_t xessFrameId = 0;
 
-	if (auto main = RE::Main::GetSingleton()) {
-		if (auto ui = RE::UI::GetSingleton()) {
-			bool menuBlock = upscaling->settings.disableInMenus && main->inMenuMode;
-			useFrameGenerationThisFrame = upscaling->settings.frameGenerationMode && main->gameActive && !menuBlock && !ui->movementToDirectionalCount;
-		}
-	}
 	// bDirectGPUCopy's guard tripped: the frames cross through system memory again, and frame generation
 	// stays off for the rest of the session so the change is impossible to miss (the log says why).
 	if (crossAdapter && bridge->DirectCopyTripped())
@@ -510,6 +794,7 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 	if (upscaling->activeFrameGenType == Upscaling::FrameGenType::kFSR3 && !FidelityFX::GetSingleton()->hudlessFormatKnown)
 		useFrameGenerationThisFrame = false;
 
+	// DLSS-G and XeSS-FG only run on the game thread (no display thread), so they read the game's state live.
 	if (upscaling->activeFrameGenType == Upscaling::FrameGenType::kDLSSG) {
 		auto dlssg = StreamlineFG::GetSingleton();
 
@@ -559,11 +844,11 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 		camera.posZ = camState.posAdjust.z;
 
 		dlssg->Present(
-			commandLists[frameIndex].get(),
-			upscaling->depthBufferShared12[frameIndex].get(),
-			upscaling->motionVectorBufferShared12[frameIndex].get(),
-			upscaling->HUDLessBufferShared12[frameIndex].get(),
-			upscaling->UIColorAlphaShared12[frameIndex].get(),
+			commandLists[slot].get(),
+			upscaling->depthBufferShared12[slot].get(),
+			upscaling->motionVectorBufferShared12[slot].get(),
+			upscaling->HUDLessBufferShared12[slot].get(),
+			upscaling->UIColorAlphaShared12[slot].get(),
 			screenSize, jitter,
 			cameraNear, cameraFar, camera);
 
@@ -585,57 +870,56 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 			xessFrameId++;
 		}
 	} else {
-		FidelityFX::FrameOverride frameOverride{};
-		const FidelityFX::FrameOverride* frameOverridePtr = nullptr;
+		FidelityFX::FrameInputs inputs = a_packet.ffx;
+		inputs.slot = slot;
+		inputs.commandList = commandLists[slot].get();
+		inputs.backBuffer = backBuffer;
 		if (upscaleLanes) {
 			// The depth and motion-vector lanes hold the render-resolution scene, so only upscaled
 			// frames can be interpolated; their UI-free frame is the FSR 4.1 result.
 			useFrameGenerationThisFrame = useFrameGenerationThisFrame && upscaledFrame;
 			if (upscaledFrame) {
-				frameOverride.hudless = secondaryUpscale->Output(frameIndex);
-				frameOverride.renderWidth = secondaryUpscale->RenderWidth();
-				frameOverride.renderHeight = secondaryUpscale->RenderHeight();
-				frameOverride.jitterX = upscaling->externalFrame.jitterX;
-				frameOverride.jitterY = upscaling->externalFrame.jitterY;
-				frameOverridePtr = &frameOverride;
+				inputs.hasOverride = true;
+				inputs.frameOverride.hudless = secondaryUpscale->Output(slot);
+				inputs.frameOverride.renderWidth = secondaryUpscale->RenderWidth();
+				inputs.frameOverride.renderHeight = secondaryUpscale->RenderHeight();
+				inputs.frameOverride.jitterX = a_packet.upscaleJitterX;
+				inputs.frameOverride.jitterY = a_packet.upscaleJitterY;
 			}
 		}
-		FidelityFX::GetSingleton()->Present(useFrameGenerationThisFrame, frameOverridePtr);
+		inputs.useFrameGeneration = useFrameGenerationThisFrame;
+		FidelityFX::GetSingleton()->Present(inputs);
 	}
 
 	if (crossAdapter)
-		bridge->MarkDisplayList(commandLists[frameIndex].get(), frameIndex, CrossAdapterBridge::kMarkListEnd);
+		bridge->MarkDisplayList(commandLists[slot].get(), slot, CrossAdapterBridge::kMarkListEnd);
 
-	DX::ThrowIfFailed(commandLists[frameIndex]->Close());
+	DX::ThrowIfFailed(commandLists[slot]->Close());
 
 	// Bracket GPU work submission with render markers
 	if (isDLSSGFrame) StreamlineFG::GetSingleton()->SetPCLMarker(sl::PCLMarker::eRenderSubmitStart);
 	if (isXeSSFrame) XeSSFG::GetSingleton()->SetMarker(XELL_RENDERSUBMIT_START, xessFrameId - 1);
 
-	ID3D12CommandList* commandListsToExecute[] = { commandLists[frameIndex].get() };
+	ID3D12CommandList* commandListsToExecute[] = { commandLists[slot].get() };
 	commandQueue->ExecuteCommandLists(1, commandListsToExecute);
 
 	if (crossAdapter) {
 		// Serialised: the staging area of this slot has been unpacked by this list; the
 		// render GPU may overwrite it. (Async: the unpack queue already signalled that.)
 		if (!bridge->IsAsyncUnpack())
-			bridge->SignalConsumed(commandQueue.get());
-		bridge->SignalDisplayListDone(commandQueue.get());
+			bridge->SignalConsumed(commandQueue.get(), slot);
+		bridge->SignalDisplayListDone(commandQueue.get(), slot);
 	}
 	if (presentPass) {
-		secondaryUpscale->EndFrame(frameIndex, upscaledFrame);
+		secondaryUpscale->EndFrame(slot, upscaledFrame);
 		secondaryUpscale->LogStats();
 	}
-	// The upscaler reports the next frame before it renders it.
-	upscaling->frameUpscaled[frameIndex] = false;
-	upscaling->externalFrame.valid = false;
-	upscaling->externalFrame.captured = false;
 
 	// XeSS-FG: tag resources AFTER main command list execute (matching sample flow)
 	// Uses the other command list slot for tagging, submitted before Present
 	if (isXeSSFrame && useFrameGenerationThisFrame) {
 		auto xess = XeSSFG::GetSingleton();
-		int tagListIdx = (frameIndex + 1) % 2;
+		int tagListIdx = (slot + 1) % 2;
 
 		// NOTE: Resetting commandAllocators[tagListIdx] here without an explicit GPU fence wait.
 		// This is safe in practice because the tag list from the previous frame was submitted
@@ -679,9 +963,9 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 
 		xess->TagResources(xessFrameId - 1,
 			commandLists[tagListIdx].get(),
-			upscaling->depthBufferShared12[frameIndex].get(),
-			upscaling->motionVectorBufferShared12[frameIndex].get(),
-			upscaling->HUDLessBufferShared12[frameIndex].get(),
+			upscaling->depthBufferShared12[slot].get(),
+			upscaling->motionVectorBufferShared12[slot].get(),
+			upscaling->HUDLessBufferShared12[slot].get(),
 			screenSize, jitterNorm,
 			deltaMs, viewMat, projMat, false);
 
@@ -694,9 +978,7 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 	if (isDLSSGFrame) StreamlineFG::GetSingleton()->SetPCLMarker(sl::PCLMarker::eRenderSubmitEnd);
 	if (isXeSSFrame) XeSSFG::GetSingleton()->SetMarker(XELL_RENDERSUBMIT_END, xessFrameId - 1);
 
-	// Fix FPS cap being e.g. 55 instead of 60
-	if (!upscaling->highFPSPhysicsFixLoaded && SyncInterval > 0)
-		SyncInterval = 1;
+	const UINT SyncInterval = a_packet.syncInterval;
 
 	// FSR SDK 2.4: the 4.0.0 swap chain's driver-assisted frame pacing switches itself off while
 	// VSync is on, and nothing else reports that.
@@ -712,58 +994,40 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 
 	// Latch UI frame index for the compositor before Streamline's Present
 	// The real Present hook needs to know which UIColorAlpha buffer was last written
-	if (isDLSSGFrame) UICompositor::GetSingleton()->SetUIFrameIndex(frameIndex);
+	if (isDLSSGFrame) UICompositor::GetSingleton()->SetUIFrameIndex(slot);
 
 	// Bracket Present with markers
 	if (isDLSSGFrame) StreamlineFG::GetSingleton()->SetPCLMarker(sl::PCLMarker::ePresentStart);
 	if (isXeSSFrame) XeSSFG::GetSingleton()->SetMarker(XELL_PRESENT_START, xessFrameId - 1);
 
 	// The FFX swap chain blocks here until the frame before this one has been presented
-	// (two replacement back buffers). Timed, because while the render thread waits here
-	// the 3090 gets no new work.
+	// (two replacement back buffers). Timed, because while the thread waits here nothing
+	// new reaches the display GPU (and, without the display thread, the 3090 gets no new work).
 	LARGE_INTEGER presentStart{};
 	QueryPerformanceCounter(&presentStart);
+	ULONG64 cyclesStart = 0;
+	if (onDisplayThread)
+		QueryThreadCycleTime(GetCurrentThread(), &cyclesStart);
 	{
 		const gtt::Scope ffxTiming(gtt::Cat::kFfxPresent);
-		DX::ThrowIfFailed(swapChain->Present(SyncInterval, Flags));
+		DX::ThrowIfFailed(swapChain->Present(SyncInterval, a_packet.flags));
 	}
 	LARGE_INTEGER presentEnd{};
 	QueryPerformanceCounter(&presentEnd);
+	if (onDisplayThread) {
+		ULONG64 cyclesEnd = 0;
+		QueryThreadCycleTime(GetCurrentThread(), &cyclesEnd);
+		displayThread.AddFfxPresent(presentEnd.QuadPart - presentStart.QuadPart, cyclesEnd - cyclesStart,
+			a_packet.ffx.qpc.QuadPart ? presentStart.QuadPart - a_packet.ffx.qpc.QuadPart : 0);
+	}
 
-	// Diagnostics: the swap chain counts every Present, including the frames FSR3 inserts,
-	// so this is the only place that shows whether frame generation actually doubles.
+	// The swap chain counts every Present, including the frames FSR3 inserts (Present's 10 s line).
 	{
 		UINT presentCount = 0;
 		if (SUCCEEDED(swapChain->GetLastPresentCount(&presentCount))) {
 			if (lastPresentCount && presentCount > lastPresentCount)
 				statPresentedFrames += presentCount - lastPresentCount;
 			lastPresentCount = presentCount;
-		}
-		++statGameFrames;
-
-		static LARGE_INTEGER frequency = []() {
-			LARGE_INTEGER f;
-			QueryPerformanceFrequency(&f);
-			return f;
-		}();
-
-		LARGE_INTEGER now{};
-		QueryPerformanceCounter(&now);
-		if (!statPresentStart.QuadPart)
-			statPresentStart = now;
-
-		const double elapsedMs = static_cast<double>(now.QuadPart - statPresentStart.QuadPart) * 1000.0 /
-		                         static_cast<double>(frequency.QuadPart);
-		if (elapsedMs >= 10000.0) {
-			const double gameFps = static_cast<double>(statGameFrames) * 1000.0 / elapsedMs;
-			const double presentedFps = static_cast<double>(statPresentedFrames) * 1000.0 / elapsedMs;
-			REX::INFO("[FG-GPU1] presented {:.1f} fps | game {:.1f} fps | generated {:.0f}%", presentedFps, gameFps,
-				presentedFps > 0.0 ? (presentedFps - gameFps) / presentedFps * 100.0 : 0.0);
-			if (const auto gpu = renderGpuTimer.TakeSummary(); !gpu.empty())
-				REX::INFO("[FG-GPU1] render GPU: {}", gpu);
-			statGameFrames = 0;
-			statPresentedFrames = 0;
-			statPresentStart = now;
 		}
 	}
 
@@ -798,36 +1062,7 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 			static_cast<double>(waitEnd.QuadPart - presentEnd.QuadPart) * qpcToMs);
 	}
 
-	// Update the frame index
-	frameIndex = swapChain->GetCurrentBackBufferIndex();
-
-	// Before the game's D3D11 work writes the next slot (Reset() below clears it): make the
-	// D3D11 context wait, on the GPU, for the render-GPU copy that last read that slot.
-	if (crossAdapter) {
-		bridge->GateD3D11(frameIndex);
-		bridge->LogStats();
-	}
-
-	// Clear resources
-	upscaling->Reset();
-
-	// Fix game running too fast
-	if (!upscaling->highFPSPhysicsFixLoaded) {
-		const gtt::Scope limiterTiming(gtt::Cat::kWait);
-		upscaling->GameFrameLimiter();
-	}
-
-	// If VSync is disabled and HighFPSPhysicsFix isn't handling pacing, use our limiter.
-	// Skip when HFPF is loaded — it handles pacing correctly including loading screens.
-	if (SyncInterval == 0 && !upscaling->highFPSPhysicsFixLoaded) {
-		const gtt::Scope limiterTiming(gtt::Cat::kWait);
-		upscaling->FrameLimiter(useFrameGenerationThisFrame);
-	}
-
-	// Everything the game records from here on is the next frame.
-	renderGpuTimer.NextFrameStart(d3d11Context.get());
-
-	return S_OK;
+	return useFrameGenerationThisFrame;
 }
 
 HRESULT DX12SwapChain::GetDevice(REFIID uuid, void** ppDevice)

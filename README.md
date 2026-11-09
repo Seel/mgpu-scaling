@@ -55,7 +55,7 @@ to this repository they are at the root, and the paths below are relative to it.
 | `tools/save-runs.ps1` | Keeps each game run's `MGPUScaling.log`, `ReShade.log` and MCM settings in `D:\fgb\runs\<time>-direct<0|1>-<hdr|sdr>` for back-to-back A/B runs (the logs are overwritten on every start) |
 | `tools/p2p-probe/` | Standalone test bed for `bDirectGPUCopy`: can the 3090 write into the 9060's VRAM, how fast in every direction, how the 9060's D3D12 can read it, does the block move under VRAM pressure, and the mod's per-frame sequence 300 times; `--upload-heap` does it all with D3D12 GPU upload heaps and no Vulkan (Windows 11) |
 | `SESSION-NOTES.md` | Session handoff: measurements, findings, next steps |
-| `plans/` | Planned work not started yet: `CPU-BOUND.md` (give the game's main thread its time back: measure it, then the display thread first), `DISPLAY-THREAD.md` (FFX Present on its own thread), `UI-TILES.md` (freeze the HUD with a motion-vector mask, then send only the UI tiles of the finished frame) |
+| `plans/` | Plans and their results: `CPU-BOUND.md` (give the game's main thread its time back: measured, then the display thread), `DISPLAY-THREAD.md` (FFX Present on its own thread, built), `SLOW-SESSIONS.md` (sessions that run slow after a load screen: findings and the next steps), `UI-TILES.md` (freeze the HUD with a motion-vector mask, then send only the UI tiles of the finished frame) |
 | `.github/workflows/build.yml` | GitHub Actions build (manual only) |
 
 The changes:
@@ -66,6 +66,9 @@ The changes:
 - `plugins/MGPUScaling/src/upscaler/` is FO4Upscaling's `Upscaling` plugin, wrapped in `namespace up` (its classes have the same names as the frame-generation part's) and patched: upscale method 3 renders for the second GPU's FSR 4.1. Its entry point is `Upscaler.cpp`.
 - `plugins/MGPUScaling/src/XSEPlugin.cpp` replaces both plugins' entry points and installs their hooks in the order the two DLLs did (see the comment there); `MGPUScaling.h/.cpp` hold the paths, the settings loader and the one-time settings migration.
 - `FrameSlots.h`: frames in flight, 2 or 3 (`bExtraFrameInFlight`); every per-frame resource is sized from it.
+- `GameThreadTime.h/.cpp` are new: where the game's main thread spends each frame (the `game thread:` line).
+- `SystemCheck.h/.cpp` are new: opts the game out of Windows power throttling at load and logs the `system:` line (why some starts run slow).
+- `DisplayThread.h/.cpp` are new: in second-GPU mode the 9060's half of each frame and FFX's Present run on a thread of their own; `DX12SwapChain::Present` hands each frame over as a `FramePacket`, `PresentDisplaySide` is the half that moves.
 - `include/PCH.h`: `stl::detour_thunk` chains behind a function another plugin hooked first instead of copying that plugin's jump unrelocated (Community Shaders' frame annotations crashed the game otherwise).
 - The top-level `CMakeLists.txt` adds the `MGPUScaling` target and drops `AAAFrameGeneration`; MCM's `config.json`/`settings.ini` are one page set with `[FrameGeneration]` and `[Upscaling]` sections.
 
@@ -277,13 +280,77 @@ records its D3D11 frame on that one thread, and every per-frame call of this plu
 count as the game's. **busy** is CPU time the thread actually ran (from its cycle count; reads ~5%
 low), the rest of the wall time it waited or slept. Read it like this:
 - **MGPU Scaling work + waiting** is what the plugin costs the game thread. The waiting inside FFX's
-  Present is time the game cannot spend on the next frame ([plans/DISPLAY-THREAD.md](plans/DISPLAY-THREAD.md) removes it).
+  Present is time the game cannot spend on the next frame; in second-GPU mode the display thread
+  ([plans/DISPLAY-THREAD.md](plans/DISPLAY-THREAD.md)) takes it off the game thread.
 - **the rest, busy** close to the frame time below the frame cap: the game thread itself is the limit
   (CPU-bound). **the rest, waiting** at the cap is mostly the frame limiter (HighFPSPhysicsFix sleeps
   outside the plugin's code); below the cap it is the game waiting on something else.
 - Calls of the plugin's code from other threads are counted at the end (`calls off the game thread`)
   and not timed. At start, `[FG] D3D11 device flags from the game: ...` shows the flags the game
   creates its device with (passed through unchanged).
+
+In second-GPU mode with FSR3 frame generation, FFX's Present and everything else submitted to the 9060
+run on a thread of their own, the **display thread** ([plans/DISPLAY-THREAD.md](plans/DISPLAY-THREAD.md)),
+so the game thread no longer waits in FFX's Present. It starts after the first frame:
+
+```
+[FG-GPU1] display thread 16780 started: the display GPU's half of each frame and FFX's Present run here; the game thread may be up to 2 frame(s) ahead of it
+```
+
+The game-thread line then shows `FFX Present 0.00` and a share `waiting for the display thread`: the
+game thread only waits there when it gets more frames ahead of the display thread than there are frames
+in flight minus one (one with two, two with `bExtraFrameInFlight = 1`). The bridge's line reads
+`display thread blocked` (it measures the thread that calls FFX's Present). The display thread logs
+its own line every 10 s. Measured 2026-11-09 17:21 (FSR 4.1 Quality, D3D12 direct copy, 3 frames in
+flight, AutoHDR), at the spot where the game ran at 66 fps with FFX's Present on the game thread:
+
+```
+[FG-GPU1] display thread: 710 frames (71.0/s) | per frame 1.94 ms of work: FFX Present 1.63 (busy 1.61), the rest 0.32 (unpack, direct list, FSR 4.1 and FFX submissions, 2130 early items) | idle 12.14 ms | from the game's Present to FFX's avg 0.12 ms max 0.4 | frames waiting behind the current one avg 0.00 max 0 | the game thread waited for this thread 0.00 ms/frame (on 0 of 710 frames, max 0.00 ms)
+[FG-GPU1] game thread: 14.09 ms/frame (max 14.5), busy 9.15 | MGPU Scaling work 0.72 ms: Present 0.19, PostDisplay 0.14, world hooks 0.34, upscaler hooks 0.05 | MGPU Scaling waiting 0.00 ms: FFX Present 0.00 (busy 0.00), waiting for the display thread 0.00, fence/latency/limiter waits 0.00 | the rest 13.36 ms (busy 8.43, waiting 4.93): the game, other plugins, the D3D11 driver | 710 frames, 14.0 hook calls/frame
+[FG-GPU1] presented 142.0 fps | game 71.0 fps | generated 50%
+```
+
+**work** is per frame on this thread, **FFX Present** the part inside FFX's swap chain (it spins on a
+fence: **busy** close to it). **from the game's Present to FFX's** is how long a frame waited before FFX
+got it: the latency this thread adds. **frames waiting** above 0 most of the time, or the game thread
+waiting often, means this thread, not the game, sets the pace. If FFX ever hands out its back buffers
+out of turn, or something on this thread throws, the log says so (CRITICAL) and the game thread
+presents by itself again for the rest of the session. Single-GPU mode, DLSS-G and XeSS-FG present from
+the game thread as before. For A/B tests only there is a hidden switch, not in MCM: `bDisplayThread = 0`
+in the `[FrameGeneration]` section of `Data\MCM\Settings\MGPUScaling.ini` (restart) puts FFX's Present
+back on the game thread. `tools/presentmon-capture.ps1` records which way each capture ran.
+
+One more line every 10 s, about the PC rather than the mod. Some game starts run at ~20 instead of 71
+fps for the whole session, and a restart fixes it (seen four times on 2026-11-08/09). In those starts
+the game thread's own work took ~2.7x the CPU time, while the mod's own share was normal. At load the
+plugin asks Windows never to power-throttle the game (`Windows power throttling for this process: opted
+out ...`) and logs the power plan. The line shows what differs in a slow start:
+
+```
+[FG-GPU1] system: game thread on CPU 5 (64% of frames, moved 31 times), speed test 4.71 GHz | per-core busy %: 1 21 6 5 98 2 1 5 1 2 1 1 1 2 | this process 3.1 cores, all processes 3.4 | Sleep(1) 1.0 ms (max 1.9), system timer 0.50 ms | game window in front 100% of frames | VRAM NVIDIA GeForce RTX 3090 9.1 of 22.8 GB (+0.4 GB in system memory), AMD Radeon RX 9060 XT 5.2 of 14.9 GB (+0.1 GB in system memory)
+```
+
+(Illustrative numbers.) In a slow start, compare with a good one:
+- **speed test** lower: the game thread's core runs slower (power management, throttling).
+- **per-core busy**: a few cores pegged and the rest idle points at core parking (power plan).
+- **Sleep(1)** ~15 ms instead of ~1 ms: Windows ignores the game's timer-resolution request.
+- **game window in front** below 100%: Windows may treat the game as background.
+- **OVER BUDGET** or GBs in system memory on the 3090: VRAM pressure.
+
+Right after the game-thread line, a second one splits the game's time between our Presents at the
+hooks (the game's work and ours together):
+
+```
+[FG-GPU1] game thread phases: our Present returns -> first world-pass hook 6.10 ms (busy 3.20, max 9.8) | -> end of imagespace 3.40 (busy 1.10, max 5.0) | -> next Present: UI, other plugins' Present hooks (HighFPSPhysicsFix's limiter) 4.30 (busy 0.90, max 6.1) | 710 of 710 frames
+```
+
+And a `threads:` line: the game's thread count, the cores the process may use, and its busiest threads
+with their CPU share, the cores each may run on, priority and name (`game thread`, `MGPU Scaling display
+thread`, ...). A busy thread "on CPU 7" instead of "on any" is pinned to one core.
+
+(Illustrative numbers.) Wall time minus busy is where the thread waits: in the first phase on the game's
+own update (its worker threads), in the second on the D3D11 driver and the 3090, in the last on the
+frame limiter (HighFPSPhysicsFix sleeps there, before Present).
 
 With `iHalfResDepthMV = 1` one more line appears:
 

@@ -10,10 +10,12 @@
 #include <d3d12.h>
 
 #include <array>
+#include <atomic>
 #include <string>
 
 #include "Buffer.h"
 #include "CrossAdapterBridge.h"
+#include "DisplayThread.h"
 
 class WrappedResource
 {
@@ -147,16 +149,24 @@ public:
 	winrt::com_ptr<ID3D12Resource> hudlessStandIn[kMaxFrameSlots];
 	ID3D12Resource* HudlessStandInFor(UINT a_slot);
 
+	// The slot the game thread's frame uses (its D3D11 work, the hooks, the bridge's side A). Without the
+	// display thread it is FFX's back-buffer index after each Present; with it the game thread counts on
+	// by itself (FFX hands out its buffers in turn), and the display side checks the two agree.
 	UINT frameIndex = 0;
 	UINT64 fenceValue = 0;
 
 	// Diagnostics: game frames rendered vs frames actually presented (the game's own plus
-	// FSR3-generated ones), reported every 10 s by Present().
+	// FSR3-generated ones), reported every 10 s by Present(). The presented count is added by whichever
+	// thread calls FFX's Present.
 	UINT lastPresentCount = 0;
 	UINT64 statGameFrames = 0;
-	UINT64 statPresentedFrames = 0;
+	std::atomic<UINT64> statPresentedFrames{ 0 };
 	LARGE_INTEGER statPresentStart{};
 	RenderGpuTimer renderGpuTimer;
+
+	// Second-GPU mode (DisplayThread.h): the display GPU's half of each frame and FFX's Present.
+	DisplayThread displayThread;
+	bool displayThreadChecked = false;  // the setting was looked at (once, after setup)
 
 	LARGE_INTEGER qpf;
 
@@ -191,6 +201,23 @@ public:
 	// Frame generation on a second GPU: called from the frame hook at which a group of lanes
 	// becomes final (world pass, HUD-less capture), so their PCIe copy starts before Present.
 	void TransferEarlyLanes(CrossAdapterBridge::LaneTiming a_timing);
+	// PostDisplay of a frame upscaled on the display GPU, after SecondaryUpscale::BeginFrame: FSR 4.1 is
+	// queued now, or by the display thread in turn.
+	void StartUpscale(UINT a_slot);
+	// The game's Present (game thread): its own half of the frame, then the display half, inline or by
+	// handing the frame to the display thread.
 	HRESULT Present(UINT SyncInterval, UINT Flags);
+	// The display GPU's half of one frame: the rest of the unpack, the frame's direct list (composite,
+	// frame generation's prepare), FFX's Present and the display-side statistics. On the game thread
+	// (inline) or the display thread. Never touches D3D11 in second-GPU mode. Returns whether frame
+	// generation ran for the frame.
+	bool PresentDisplaySide(const FramePacket& a_packet);
+	// The display thread's work items (DisplayThread::Run).
+	void RunDisplayWork(DisplayThread::Work& a_work);
 	HRESULT GetDevice(_In_ REFIID riid, _COM_Outptr_ void** ppDevice);
+
+private:
+	// Once, at the first Present after the frame-generation resources exist: starts the display thread
+	// in second-GPU mode with FSR3 frame generation (everything else presents from the game thread).
+	void StartDisplayThread();
 };

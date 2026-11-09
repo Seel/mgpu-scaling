@@ -15,6 +15,7 @@
 #include "MGPUScaling.h"
 
 #include "DX11Hooks.h"  // frame generation (plugins/FrameGeneration/src)
+#include "SystemCheck.h"
 #include "Upscaling.h"  // frame generation's state, not the upscaler
 #include "upscaler/Upscaler.h"
 
@@ -91,6 +92,10 @@ extern "C" DLLEXPORT bool F4SEAPI F4SEPlugin_Load(const F4SE::LoadInterface* a_f
 				 L"MGPU Scaling stays off for this session.");
 		return false;
 	}
+
+	// Some starts run the game thread slowly for the whole session (SystemCheck.h): no power throttling,
+	// and one line every 10 s that shows why if it still happens.
+	syscheck::Start();
 
 	mgpu::MigrateSettings();
 

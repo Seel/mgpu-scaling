@@ -19,7 +19,8 @@
 // chain is FFX's, presented from FFX's own thread.
 //
 // Only the game thread is timed: the first thread that calls FrameBoundary (the game's Present).
-// Scopes on any other thread are counted and otherwise ignored. One log line every 10 s.
+// Scopes on any other thread are counted and otherwise ignored, except on a thread that called
+// IgnoreThisThread (the display thread, which logs its own line). One log line every 10 s.
 // Cost: two QPC reads per scope; two cycle-time reads per frame and per wait.
 
 #include <cstdint>
@@ -35,11 +36,27 @@ namespace gtt
 		kUpscalerHooks,  // the upscaler's hooks: jitter, dynamic resolution, sampler and target overrides
 		kFfxPresent,     // inside FFX's swap-chain Present (mostly waiting for FFX's presenter thread)
 		kWait,           // our other CPU waits: fence waits, the frame-latency wait, our frame limiter
+		kDisplayWait,    // second-GPU mode: waiting for the display thread to take the frame (back-pressure)
 		kCount
 	};
 
 	// At the start of every game frame: the top of DX12SwapChain::Present, outside any scope.
 	void FrameBoundary() noexcept;
+
+	// Scopes on the calling thread are neither timed nor counted as "off the game thread" from now on.
+	void IgnoreThisThread() noexcept;
+
+	// Points in the game thread's frame, for a second line that splits the time between our Presents into
+	// phases (where the thread works, and where it waits): our Present returning to the game (the last thing
+	// in DX12SwapChain::Present), the first world-pass hook, the end of imagespace. The next FrameBoundary
+	// closes the frame. Each point counts once per frame and only after the one before it.
+	enum class Point : std::uint8_t
+	{
+		kWorld = 1,           // the first world-pass hook of the frame
+		kImagespaceDone = 2,  // imagespace finished (the PostDisplay hook), the UI comes next
+	};
+	void PresentReturns() noexcept;
+	void At(Point a_point) noexcept;
 
 	class Scope
 	{

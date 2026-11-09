@@ -64,10 +64,15 @@ function Get-FsrConfig {
         if ($game) { return ("no frame generation this session ({0} written {1:HH:mm:ss}, no [FSR] lines)" -f [IO.Path]::GetFileName($log), $written) }
         return "unknown (log has no [FSR] lines - older plugin build?)"
     }
-    if ($runtime -match '1\.1\.4') { return "SDK 1.1.4: swap chain 3.1.4 + FG 3.1.4" }
+    # Who called FFX's Present: the display thread (second-GPU mode), or the game thread (single GPU, the
+    # hidden bDisplayThread = 0 test switch, or a fallback the log reports as CRITICAL).
+    $thread = if ($lines -match 'display thread off for the rest of the session') { 'display thread: fell back to the game thread' }
+              elseif ($lines -match 'display thread \d+ started') { 'display thread: on' }
+              else { 'display thread: off (FFX Present on the game thread)' }
+    if ($runtime -match '1\.1\.4') { return "SDK 1.1.4: swap chain 3.1.4 + FG 3.1.4; $thread" }
     $inUse = $lines | Where-Object { $_ -match '\[FSR\] in use: swap chain (\S+) \+ frame generation (\S+)' } | Select-Object -Last 1
-    if ($inUse -and $inUse -match 'swap chain (\S+) \+ frame generation (\S+)') { return "SDK 2.4: swap chain $($Matches[1]) + FG $($Matches[2])" }
-    return "SDK 2.4: providers not logged yet"
+    if ($inUse -and $inUse -match 'swap chain (\S+) \+ frame generation (\S+)') { return "SDK 2.4: swap chain $($Matches[1]) + FG $($Matches[2]); $thread" }
+    return "SDK 2.4: providers not logged yet; $thread"
 }
 
 if ($Csv) {

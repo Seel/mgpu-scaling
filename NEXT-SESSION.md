@@ -1,5 +1,46 @@
 # Next session: start here
 
+## Current focus: slow sessions after load screens -> [plans/SLOW-SESSIONS.md](plans/SLOW-SESSIONS.md)
+
+Some load screens leave the game at half the frame cap (or somewhat lower) until the next load; the user
+never saw it without MGPU Scaling. The plan lists what the logs show, five hypotheses with tests (NVIDIA
+threaded optimization first), three small diagnostics to build first, and a 10-loads-per-configuration
+test protocol. Latest build: `D:\fgb\MGPU-Scaling.zip` 18:17 (display thread always on in second-GPU
+mode, hidden `bDisplayThread = 0` ini switch for A/B, power-throttling opt-out, `system:`, `game thread
+phases:` and `threads:` lines). The user's HighFPSPhysicsFix ini now has `OneThreadWhileLoading=false`
+(18:20); they may want it back on for a new game.
+
+
+## Phase 2 done: the display thread (2026-11-09 afternoon)
+
+FFX's Present and the display GPU's half of each frame run on their own thread, always in second-GPU
+mode (no setting any more). At the measured spot: 71 fps (the cap) instead of 66, the game thread
+never waits for it ([plans/DISPLAY-THREAD.md](plans/DISPLAY-THREAD.md), "Result"). Build
+`D:\fgb\MGPU-Scaling.zip` 17:31: the build the user tested at 17:20, minus the setting, plus the fixes
+from an independent review (exit and error paths, test presents; DISPLAY-THREAD.md "As built").
+Open:
+- Not tested yet: menus/Pip-Boy/loading another save/alt-tab over a longer session, 2 frames in flight,
+  PresentMon pacing.
+- **Slow state after some load screens**: the game's update gets slow and its helper work sits on one
+  core (DISPLAY-THREAD.md "Update 18:15"). Suspect HighFPSPhysicsFix `OneThreadWhileLoading=true`; the
+  user tests `false`. Build 18:17's `threads:` line shows whether threads are pinned in a slow window.
+- **The slow state flips at menu closes** (pause menu, loading a save) and then sits at a fraction of
+  the cap (35.5 = half of 71) with the game thread idle half the time; DISPLAY-THREAD.md "Update 18:05".
+  Build 18:09 logs `game thread phases:`. When it happens again, compare the phases line of a slow
+  window with a good one: the phase that gains the ~13 ms of non-busy time says who waits.
+- **Pacing A/B at the heavier location** (probably the same problem, it followed a pause-menu close) (the 3090 is the limit there, ~60 fps): PresentMon, 60 s each,
+  `bDisplayThread = 1` vs `= 0` (hidden ini switch, build 17:51), same spot and camera. Captures in
+  `D:\fgb\presentmon\captures`; `tools/presentmon-summary.ps1` compares them. See DISPLAY-THREAD.md,
+  "Open: frame pacing".
+- **The intermittent slow start** (~20 fps for a whole session, a restart fixes it; 17:16, 17:19, 17:33,
+  and 11-08 01:51): not the display thread or the inline path; the game thread itself runs slowly.
+  Build 17:42 opts the game out of Windows power throttling (maybe that alone fixes it) and logs a
+  `[FG-GPU1] system:` line every 10 s. When a slow start happens again: keep the log
+  (`tools/save-runs.ps1`) and compare its `system:` lines with a good start's (README, "What to look
+  for"). If no slow start appears over many starts, the opt-out probably fixed it.
+- Next on the plan: phase 3 (the rest of the mod's ~0.7 ms on the game thread), or phase 0 (power plan),
+  or back to UI tiles, since the game thread now has ~5 ms of slack at the cap.
+
 ## Current focus: the CPU-bound game thread (2026-11-09)
 
 Plan: [plans/CPU-BOUND.md](plans/CPU-BOUND.md). The mod runs on Fallout 4's main thread and costs it

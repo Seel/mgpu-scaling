@@ -651,22 +651,51 @@ float FidelityFX::VerticalFov()
 	return worldFov;
 }
 
-void FidelityFX::Present(bool a_useFrameGeneration, const FrameOverride* a_override)
+void FidelityFX::CaptureGameState(FrameInputs& a_inputs)
+{
+	static auto gameViewport = State_GetSingleton();
+	static auto renderTargetManager = RenderTargetManager_GetSingleton();
+
+	QueryPerformanceCounter(&a_inputs.qpc);
+	a_inputs.screenWidth = gameViewport->screenWidth;
+	a_inputs.screenHeight = gameViewport->screenHeight;
+	a_inputs.offsetX = gameViewport->offsetX;
+	a_inputs.offsetY = gameViewport->offsetY;
+	a_inputs.dynamicWidthRatio = renderTargetManager->dynamicWidthRatio;
+	a_inputs.dynamicHeightRatio = renderTargetManager->dynamicHeightRatio;
+	a_inputs.cameraNear = *(float*)REL::ID({ 57985, 2712882, 2712882 }).address();
+	a_inputs.cameraFar = *(float*)REL::ID({ 958877, 2712883, 2712883 }).address();
+
+	// Fallout 4 renders camera-relative: the view matrix carries no translation, and
+	// posAdjust is the camera's world position (the DLSS-G path uses it the same way).
+	const auto& cameraState = gameViewport->cameraState;
+	const auto& view = cameraState.camViewData;
+	a_inputs.cameraPosition[0] = cameraState.posAdjust.x;
+	a_inputs.cameraPosition[1] = cameraState.posAdjust.y;
+	a_inputs.cameraPosition[2] = cameraState.posAdjust.z;
+	StoreUnit(a_inputs.cameraUp, view.viewUp);
+	StoreUnit(a_inputs.cameraRight, view.viewRight);
+	StoreUnit(a_inputs.cameraForward, view.viewDir);
+	a_inputs.fovY = VerticalFov();
+}
+
+void FidelityFX::Present(const FrameInputs& a_inputs)
 {
 	auto upscaling = Upscaling::GetSingleton();
 	auto dx12SwapChain = DX12SwapChain::GetSingleton();
-	auto commandList = dx12SwapChain->commandLists[dx12SwapChain->frameIndex].get();
+	auto commandList = a_inputs.commandList;
+	bool useFrameGeneration = a_inputs.useFrameGeneration;
+	const FrameOverride* frameOverride = a_inputs.hasOverride ? &a_inputs.frameOverride : nullptr;
 
 	// FG-GPU1 upscaling: the UI-free frame is the FSR 4.1 output, not the render-resolution lane.
-	ID3D12Resource* HUDLessColor = a_override ? a_override->hudless :
-											  upscaling->HUDLessBufferShared12[dx12SwapChain->frameIndex].get();
+	ID3D12Resource* HUDLessColor = frameOverride ? frameOverride->hudless : upscaling->HUDLessBufferShared12[a_inputs.slot].get();
 
 	// Test branch (test/mv-freeze-hud-bars): bSendHudlessFrame = 0. FFX still needs a colour
 	// resource to interpolate. Handing it none left the frame generation context without its
 	// scene — the screen went black and only the UI composite survived. So give it a copy of the
 	// composited back buffer instead: the UI difference is then zero, no UI is extracted, and the
 	// HUD is interpolated together with the scene, which is what the switch means on one GPU.
-	if (a_useFrameGeneration && !upscaling->settings.sendHudlessFrame) {
+	if (useFrameGeneration && !a_inputs.sendHudlessFrame) {
 		// FFX was told the UI-free input is RGBA8 (CreateContextDescFrameGenerationHudless, when the
 		// back buffer is another format) and a plain copy can only land in a matching format, so the
 		// stand-in works while the back buffer really is RGBA8. Under an HDR add-on it does not:
@@ -679,9 +708,9 @@ void FidelityFX::Present(bool a_useFrameGeneration, const FrameOverride* a_overr
 						  "frame generation stays off while the switch is 0 (disable ReShade's AutoHDR to run the test)",
 					static_cast<int>(dx12SwapChain->displayFormat));
 			}
-			a_useFrameGeneration = false;
-		} else if (ID3D12Resource* standIn = dx12SwapChain->HudlessStandInFor(dx12SwapChain->frameIndex)) {
-			ID3D12Resource* composed = dx12SwapChain->swapChainBuffers[dx12SwapChain->frameIndex].get();
+			useFrameGeneration = false;
+		} else if (ID3D12Resource* standIn = a_inputs.backBuffer ? dx12SwapChain->HudlessStandInFor(a_inputs.slot) : nullptr) {
+			ID3D12Resource* composed = a_inputs.backBuffer;
 			D3D12_RESOURCE_BARRIER toCopy[2]{};
 			for (auto& barrier : toCopy) {
 				barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -714,12 +743,12 @@ void FidelityFX::Present(bool a_useFrameGeneration, const FrameOverride* a_overr
 			HUDLessColor = standIn;
 		}
 	}
-	auto depth = upscaling->depthBufferShared12[dx12SwapChain->frameIndex].get();
-	auto motionVectors = upscaling->motionVectorBufferShared12[dx12SwapChain->frameIndex].get();
+	auto depth = upscaling->depthBufferShared12[a_inputs.slot].get();
+	auto motionVectors = upscaling->motionVectorBufferShared12[a_inputs.slot].get();
 
 	ffx::ConfigureDescFrameGeneration configParameters{};
 
-	if (a_useFrameGeneration) {
+	if (useFrameGeneration) {
 		configParameters.frameGenerationEnabled = true;
 
 		configParameters.frameGenerationCallback = FrameGenerationCallback;
@@ -762,14 +791,10 @@ void FidelityFX::Present(bool a_useFrameGeneration, const FrameOverride* a_overr
 		return freq;
 		}();
 
-	static LARGE_INTEGER lastFrameTime = []() {
-		LARGE_INTEGER time;
-		QueryPerformanceCounter(&time);
-		return time;
-		}();
-
-	LARGE_INTEGER currentFrameTime;
-	QueryPerformanceCounter(&currentFrameTime);
+	// The game's frame time: between the frames' Present calls on the game thread (captured with the frame,
+	// so it stays right when the display thread drives FFX a frame or two later).
+	static LARGE_INTEGER lastFrameTime = a_inputs.qpc;
+	const LARGE_INTEGER currentFrameTime = a_inputs.qpc;
 
 	float deltaTime = static_cast<float>(currentFrameTime.QuadPart - lastFrameTime.QuadPart) / static_cast<float>(frequency.QuadPart);
 
@@ -778,15 +803,12 @@ void FidelityFX::Present(bool a_useFrameGeneration, const FrameOverride* a_overr
 	// SDK 2.4: tell FSR when generation restarts (menus, loading) instead of letting it
 	// interpolate across the gap. The 1.1.4 prepare struct has no working reset field.
 	static bool wasGenerating = false;
-	const bool resetHistory = a_useFrameGeneration && !wasGenerating;
-	wasGenerating = a_useFrameGeneration;
+	const bool resetHistory = useFrameGeneration && !wasGenerating;
+	wasGenerating = useFrameGeneration;
 
-	if (a_useFrameGeneration) {
-		static auto gameViewport = State_GetSingleton();
-		static auto renderTargetManager = RenderTargetManager_GetSingleton();
-
-		auto screenSize = float2(float(gameViewport->screenWidth), float(gameViewport->screenHeight));
-		auto renderSize = float2(screenSize.x * renderTargetManager->dynamicWidthRatio, screenSize.y * renderTargetManager->dynamicHeightRatio);
+	if (useFrameGeneration) {
+		auto screenSize = float2(float(a_inputs.screenWidth), float(a_inputs.screenHeight));
+		auto renderSize = float2(screenSize.x * a_inputs.dynamicWidthRatio, screenSize.y * a_inputs.dynamicHeightRatio);
 		uint renderWidth = static_cast<uint>(renderSize.x);
 		uint renderHeight = static_cast<uint>(renderSize.y);
 		float jitterScale = 1.0f;
@@ -802,19 +824,19 @@ void FidelityFX::Present(bool a_useFrameGeneration, const FrameOverride* a_overr
 		}
 
 		float2 jitter;
-		jitter.x = -gameViewport->offsetX * screenSize.x / 2.0f;
-		jitter.y = gameViewport->offsetY * screenSize.y / 2.0f;
-		float2 jitterOffset(-jitter.x / renderTargetManager->dynamicWidthRatio * jitterScale,
-			-jitter.y / renderTargetManager->dynamicHeightRatio * jitterScale);
+		jitter.x = -a_inputs.offsetX * screenSize.x / 2.0f;
+		jitter.y = a_inputs.offsetY * screenSize.y / 2.0f;
+		float2 jitterOffset(-jitter.x / a_inputs.dynamicWidthRatio * jitterScale,
+			-jitter.y / a_inputs.dynamicHeightRatio * jitterScale);
 
 		// FG-GPU1 upscaling: depth and motion vectors are the render-resolution lanes, and the size
 		// and jitter come from the upscaler for this frame instead of the dynamic-resolution state,
 		// which other hooks change around Present.
-		if (a_override) {
-			renderWidth = a_override->renderWidth;
-			renderHeight = a_override->renderHeight;
+		if (frameOverride) {
+			renderWidth = frameOverride->renderWidth;
+			renderHeight = frameOverride->renderHeight;
 			renderSize = float2(static_cast<float>(renderWidth), static_cast<float>(renderHeight));
-			jitterOffset = float2(-a_override->jitterX, -a_override->jitterY);
+			jitterOffset = float2(-frameOverride->jitterX, -frameOverride->jitterY);
 		}
 
 		// The fields both prepare structs share, filled the same way for both runtimes.
@@ -827,8 +849,8 @@ void FidelityFX::Present(bool a_useFrameGeneration, const FrameOverride* a_overr
 			a_prepare.jitterOffset.x = jitterOffset.x;
 			a_prepare.jitterOffset.y = jitterOffset.y;
 			a_prepare.frameTimeDelta = deltaTime * 1000.f;
-			a_prepare.cameraNear = *(float*)REL::ID({ 57985, 2712882, 2712882 }).address();
-			a_prepare.cameraFar = *(float*)REL::ID({ 958877, 2712883, 2712883 }).address();
+			a_prepare.cameraNear = a_inputs.cameraNear;
+			a_prepare.cameraFar = a_inputs.cameraFar;
 			a_prepare.cameraFovAngleVertical = 1.0f;
 			a_prepare.viewSpaceToMetersFactor = 0.01428222656f;
 			a_prepare.frameID = frameID;
@@ -843,18 +865,16 @@ void FidelityFX::Present(bool a_useFrameGeneration, const FrameOverride* a_overr
 			fillCommon(dispatchParameters);
 			dispatchParameters.reset = resetHistory;
 
-			// Fallout 4 renders camera-relative: the view matrix carries no translation, and
-			// posAdjust is the camera's world position (the DLSS-G path uses it the same way).
-			const auto& cameraState = gameViewport->cameraState;
-			const auto& view = cameraState.camViewData;
-			dispatchParameters.cameraPosition[0] = cameraState.posAdjust.x;
-			dispatchParameters.cameraPosition[1] = cameraState.posAdjust.y;
-			dispatchParameters.cameraPosition[2] = cameraState.posAdjust.z;
-			StoreUnit(dispatchParameters.cameraUp, view.viewUp);
-			StoreUnit(dispatchParameters.cameraRight, view.viewRight);
-			StoreUnit(dispatchParameters.cameraForward, view.viewDir);
+			// The camera as CaptureGameState read it (camera-relative rendering: posAdjust is the
+			// camera's world position; unit up/right/forward vectors).
+			for (int i = 0; i < 3; ++i) {
+				dispatchParameters.cameraPosition[i] = a_inputs.cameraPosition[i];
+				dispatchParameters.cameraUp[i] = a_inputs.cameraUp[i];
+				dispatchParameters.cameraRight[i] = a_inputs.cameraRight[i];
+				dispatchParameters.cameraForward[i] = a_inputs.cameraForward[i];
+			}
 
-			dispatchParameters.cameraFovAngleVertical = VerticalFov();
+			dispatchParameters.cameraFovAngleVertical = a_inputs.fovY;
 
 			prepareResult = ffxm::Dispatch(frameGenContext, dispatchParameters);
 		} else {

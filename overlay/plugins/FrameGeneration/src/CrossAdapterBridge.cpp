@@ -580,10 +580,9 @@ winrt::com_ptr<IDXGIAdapter1> CrossAdapterBridge::SelectSecondaryAdapter(IDXGIAd
 
 void CrossAdapterBridge::Fail(const char* a_where, HRESULT a_hr)
 {
-	if (active)
+	if (active.exchange(false))
 		REX::CRITICAL("[FG-GPU1] {} failed (hr={:#010x}); cross-adapter transport disabled", a_where,
 			static_cast<std::uint32_t>(a_hr));
-	active = false;
 }
 
 HRESULT CrossAdapterBridge::CreateSharedFencePair(UINT64 a_initial, winrt::com_ptr<ID3D12Fence>& a_onA,
@@ -649,16 +648,41 @@ HRESULT CrossAdapterBridge::CreateSharedHeapPair(UINT64 a_size, winrt::com_ptr<I
 	return hr;
 }
 
+namespace
+{
+	// One wait event per thread: the game thread and the display thread both wait on fences.
+	HANDLE ThreadFenceEvent() noexcept
+	{
+		struct Holder
+		{
+			HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+			~Holder()
+			{
+				if (event)
+					CloseHandle(event);
+			}
+		};
+		thread_local Holder holder;
+		return holder.event;
+	}
+}
+
 HRESULT CrossAdapterBridge::WaitCpu(ID3D12Fence* a_fence, UINT64 a_value)
 {
 	if (a_fence->GetCompletedValue() >= a_value)
 		return S_OK;
-	++statCpuWaits;
+	{
+		const std::lock_guard statsLock(statsMutex);
+		++statCpuWaits;
+	}
 	const gtt::Scope waitTiming(gtt::Cat::kWait);  // on the game thread: our waiting, not our work
-	HRESULT hr = a_fence->SetEventOnCompletion(a_value, fenceEvent);
+	const HANDLE event = ThreadFenceEvent();
+	if (!event)
+		return HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE);
+	HRESULT hr = a_fence->SetEventOnCompletion(a_value, event);
 	if (FAILED(hr))
 		return hr;
-	if (WaitForSingleObject(fenceEvent, 2000) != WAIT_OBJECT_0)
+	if (WaitForSingleObject(event, 2000) != WAIT_OBJECT_0)
 		return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
 	return S_OK;
 }
@@ -1262,8 +1286,18 @@ void CrossAdapterBridge::DisableDirectCopy()
 	checkUploadA = nullptr;
 }
 
+bool CrossAdapterBridge::HookProcessExit()
+{
+	return InstallExitHooks();
+}
+
 void CrossAdapterBridge::ReleaseDirectCopyForExit(const char* a_why) noexcept
 {
+	// Second-GPU mode: the display thread finishes what it was given and stops first, so it does not read
+	// a block while it is released below.
+	if (exitCallback)
+		exitCallback();
+
 	// On the render thread (where FO4 quits) the lock is free or already ours; on another thread wait for
 	// the frame being assembled to finish. If that takes over 2 s, leave things alone rather than pull
 	// the heaps out from under it.
@@ -1304,9 +1338,8 @@ void CrossAdapterBridge::ReleaseDirectCopyForExit(const char* a_why) noexcept
 
 void CrossAdapterBridge::TripDirectCopy(const std::string& a_why)
 {
-	if (directCopyTripped)
+	if (directCopyTripped.exchange(true))
 		return;
-	directCopyTripped = true;
 	directCopy = false;
 	REX::CRITICAL("[FG-GPU1] direct GPU copy guard: {}. Frames cross through system memory from the next frame on and "
 				  "frame generation is OFF for the rest of the session. Restart the game; set bDirectGPUCopy = 0 (or try "
@@ -1424,10 +1457,11 @@ HRESULT CrossAdapterBridge::PrepareFrame(UINT a_slot)
 		}
 	}
 
-	currentSlot = a_slot;
 	frameSlot = a_slot;
 	frameStarted = true;
 	slotTransfer[a_slot] = frame;
+	slotDirect[a_slot] = frameDirect;
+	slotLastLaneValue[a_slot] = 0;
 	return S_OK;
 }
 
@@ -1501,6 +1535,10 @@ HRESULT CrossAdapterBridge::SubmitLane(Lane& a_lane, size_t a_laneIndex, UINT a_
 	}
 	laneValue[a_laneIndex] = value;
 	laneFrame[a_laneIndex] = transferValue;
+	// B's side reads these, possibly while A already assembles the next frame in another slot.
+	slotLaneValue[a_slot][a_laneIndex] = value;
+	slotLaneFrame[a_slot][a_laneIndex] = transferValue;
+	slotLastLaneValue[a_slot] = value;
 	return S_OK;
 }
 
@@ -1564,6 +1602,7 @@ HRESULT CrossAdapterBridge::TransferGroup(ID3D12Fence* a_producerFenceA, UINT64 
 	if (copied) {
 		LARGE_INTEGER submitEnd{};
 		QueryPerformanceCounter(&submitEnd);
+		const std::lock_guard statsLock(statsMutex);
 		statCpuSubmitMs += QpcMs(submitStart, submitEnd, qpcFrequency);
 	}
 	return S_OK;
@@ -1629,7 +1668,10 @@ HRESULT CrossAdapterBridge::Transfer(ID3D12Fence* a_producerFenceA, UINT64 a_pro
 
 	LARGE_INTEGER submitEnd{};
 	QueryPerformanceCounter(&submitEnd);
-	statCpuSubmitMs += QpcMs(submitStart, submitEnd, qpcFrequency);
+	{
+		const std::lock_guard statsLock(statsMutex);
+		statCpuSubmitMs += QpcMs(submitStart, submitEnd, qpcFrequency);
+	}
 	++statFrames;
 	const UINT64 consumed = consumedFenceA->GetCompletedValue();
 	statMaxLag = (std::max)(statMaxLag, transferValue > consumed ? transferValue - consumed : 0);
@@ -1729,13 +1771,13 @@ bool CrossAdapterBridge::RecordLaneCopy(ID3D12GraphicsCommandList* a_list, Lane&
 	return true;
 }
 
-HRESULT CrossAdapterBridge::Unpack(UINT a_slot, int a_backBufferLane, ID3D12Resource* a_backBuffer,
+HRESULT CrossAdapterBridge::Unpack(UINT a_slot, UINT64 a_frame, int a_backBufferLane, ID3D12Resource* a_backBuffer,
 	ID3D12CommandQueue* a_queueB)
 {
 	if (!active)
 		return E_FAIL;
-	if (!asyncUnpack || !copyQueueB || a_slot >= kSlots || !a_queueB || lanes.empty() ||
-		slotTransfer[a_slot] != transferValue) {
+	if (!asyncUnpack || !copyQueueB || a_slot >= kSlots || !a_queueB || lanes.empty() || !a_frame ||
+		slotTransfer[a_slot] != a_frame) {
 		Fail("Unpack (bad arguments)", E_INVALIDARG);
 		return E_INVALIDARG;
 	}
@@ -1743,8 +1785,8 @@ HRESULT CrossAdapterBridge::Unpack(UINT a_slot, int a_backBufferLane, ID3D12Reso
 	LARGE_INTEGER submitStart{};
 	QueryPerformanceCounter(&submitStart);
 
-	const UINT64 frame = transferValue;
-	HRESULT hr = BeginUnpack(a_slot);
+	const UINT64 frame = a_frame;
+	HRESULT hr = BeginUnpack(a_slot, frame);
 	if (FAILED(hr))
 		return hr;
 
@@ -1782,23 +1824,26 @@ HRESULT CrossAdapterBridge::Unpack(UINT a_slot, int a_backBufferLane, ID3D12Reso
 
 	LARGE_INTEGER submitEnd{};
 	QueryPerformanceCounter(&submitEnd);
-	statCpuSubmitMs += QpcMs(submitStart, submitEnd, qpcFrequency);
+	{
+		const std::lock_guard statsLock(statsMutex);
+		statCpuSubmitMs += QpcMs(submitStart, submitEnd, qpcFrequency);
+	}
 	return S_OK;
 }
 
-HRESULT CrossAdapterBridge::UnpackGroup(UINT a_slot, LaneTiming a_timing)
+HRESULT CrossAdapterBridge::UnpackGroup(UINT a_slot, UINT64 a_frame, LaneTiming a_timing)
 {
 	if (!active || !asyncUnpack || !copyQueueB || a_timing == LaneTiming::kPresent)
 		return S_OK;
-	if (a_slot >= kSlots || slotTransfer[a_slot] != transferValue)
+	if (a_slot >= kSlots || !a_frame || slotTransfer[a_slot] != a_frame)
 		return S_OK;  // no frame in progress on this slot; Present reads everything
 
-	const UINT64 frame = transferValue;
+	const UINT64 frame = a_frame;
 	std::array<size_t, kMaxLanes> order{};
 	size_t orderCount = 0;
 	for (size_t index = 0; index < lanes.size(); ++index) {
 		// Only lanes this frame has already sent and nobody has read yet.
-		if (lanes[index].timing != a_timing || laneFrame[index] != frame || laneUnpackFrame[index] == frame)
+		if (lanes[index].timing != a_timing || slotLaneFrame[a_slot][index] != frame || laneUnpackFrame[index] == frame)
 			continue;
 		order[orderCount++] = index;
 	}
@@ -1808,7 +1853,7 @@ HRESULT CrossAdapterBridge::UnpackGroup(UINT a_slot, LaneTiming a_timing)
 	LARGE_INTEGER submitStart{};
 	QueryPerformanceCounter(&submitStart);
 
-	HRESULT hr = BeginUnpack(a_slot);
+	HRESULT hr = BeginUnpack(a_slot, frame);
 	if (SUCCEEDED(hr)) {
 		const UINT markBase = a_timing == LaneTiming::kWorld ? kMarkWorld : kMarkHudless;
 		hr = SubmitUnpackLanes(a_slot, order.data(), orderCount, markBase, false, -1, nullptr);
@@ -1816,13 +1861,16 @@ HRESULT CrossAdapterBridge::UnpackGroup(UINT a_slot, LaneTiming a_timing)
 
 	LARGE_INTEGER submitEnd{};
 	QueryPerformanceCounter(&submitEnd);
-	statCpuSubmitMs += QpcMs(submitStart, submitEnd, qpcFrequency);
+	{
+		const std::lock_guard statsLock(statsMutex);
+		statCpuSubmitMs += QpcMs(submitStart, submitEnd, qpcFrequency);
+	}
 	return hr;
 }
 
-HRESULT CrossAdapterBridge::BeginUnpack(UINT a_slot)
+HRESULT CrossAdapterBridge::BeginUnpack(UINT a_slot, UINT64 a_frame)
 {
-	const UINT64 frame = transferValue;
+	const UINT64 frame = a_frame;
 	if (unpackStarted) {
 		if (unpackFrame == frame)
 			return S_OK;
@@ -1882,7 +1930,7 @@ HRESULT CrossAdapterBridge::SubmitUnpackLanes(UINT a_slot, const size_t* a_order
 		if (!dest && static_cast<int>(index) == a_backBufferLane)
 			dest = a_backBuffer;
 
-		if (laneFrame[index] != unpackFrame) {
+		if (slotLaneFrame[a_slot][index] != unpackFrame) {
 			Fail("Unpack (a lane was not transferred for this frame)", E_FAIL);
 			return E_FAIL;
 		}
@@ -1897,7 +1945,7 @@ HRESULT CrossAdapterBridge::SubmitUnpackLanes(UINT a_slot, const size_t* a_order
 
 		// bDirectGPUCopy: the lane is read from local VRAM instead of the cross-adapter heap: its GPU upload
 		// heap (D3D12 route) or its landing heap (Vulkan route).
-		ID3D12Resource* directSource = frameDirect ? DirectSourceB(lane) : nullptr;
+		ID3D12Resource* directSource = slotDirect[a_slot] ? DirectSourceB(lane) : nullptr;
 		const bool direct = directSource != nullptr;
 
 		// Mirrors are COMMON between uses; the back buffer is PRESENT, which is the same state.
@@ -1919,7 +1967,7 @@ HRESULT CrossAdapterBridge::SubmitUnpackLanes(UINT a_slot, const size_t* a_order
 		}
 
 		// Start on this lane as soon as it has crossed, while the next one is still in flight.
-		hr = copyQueueB->Wait(transferFenceB.get(), laneValue[index]);
+		hr = copyQueueB->Wait(transferFenceB.get(), slotLaneValue[a_slot][index]);
 		if (FAILED(hr)) {
 			Fail("unpack queue Wait (transfer)", hr);
 			return hr;
@@ -1957,23 +2005,25 @@ HRESULT CrossAdapterBridge::SubmitUnpackLanes(UINT a_slot, const size_t* a_order
 	return S_OK;
 }
 
-HRESULT CrossAdapterBridge::WaitForLaneReads(ID3D12CommandQueue* a_queue, const int* a_lanes, size_t a_count,
+HRESULT CrossAdapterBridge::WaitForLaneReads(ID3D12CommandQueue* a_queue, UINT a_slot, const int* a_lanes, size_t a_count,
 	bool& a_queued)
 {
 	a_queued = false;
 	if (!active)
 		return E_FAIL;
-	if (!asyncUnpack || !copyQueueB || !readFenceB || !a_queue || !a_lanes)
+	if (!asyncUnpack || !copyQueueB || !readFenceB || !a_queue || !a_lanes || a_slot >= kSlots)
 		return E_INVALIDARG;
 
-	// Only the frame being assembled: its lanes were sent (laneFrame) and their reads queued.
+	// Only the slot's frame: its lanes were sent (slotLaneFrame) and their reads queued. Before this
+	// frame's first transfer the slot still names an older frame, whose lanes have been read since.
+	const UINT64 frame = slotTransfer[a_slot];
 	UINT64 value = 0;
 	for (size_t position = 0; position < a_count; ++position) {
 		const int lane = a_lanes[position];
 		if (lane < 0 || static_cast<size_t>(lane) >= lanes.size())
 			return E_INVALIDARG;
 		const auto index = static_cast<size_t>(lane);
-		if (laneFrame[index] != transferValue || laneUnpackFrame[index] != transferValue)
+		if (!frame || slotLaneFrame[a_slot][index] != frame || laneUnpackFrame[index] != frame)
 			return S_OK;
 		value = (std::max)(value, laneReadValue[index]);
 	}
@@ -2004,15 +2054,15 @@ bool CrossAdapterBridge::DisplayListDone(UINT a_slot) const noexcept
 	return displayDoneFenceB->GetCompletedValue() >= slotDisplayDone[a_slot];
 }
 
-HRESULT CrossAdapterBridge::WaitTransfer(ID3D12CommandQueue* a_queueB)
+HRESULT CrossAdapterBridge::WaitTransfer(ID3D12CommandQueue* a_queueB, UINT a_slot)
 {
 	if (!active)
 		return E_FAIL;
-	if (!a_queueB || lanes.empty()) {
+	if (!a_queueB || lanes.empty() || a_slot >= kSlots) {
 		Fail("WaitTransfer (bad arguments)", E_INVALIDARG);
 		return E_INVALIDARG;
 	}
-	const HRESULT hr = a_queueB->Wait(transferFenceB.get(), nextLaneValue);
+	const HRESULT hr = a_queueB->Wait(transferFenceB.get(), slotLastLaneValue[a_slot]);
 	if (FAILED(hr))
 		Fail("transfer fence Wait", hr);
 	return hr;
@@ -2065,11 +2115,11 @@ void CrossAdapterBridge::RecordUnpackTo(ID3D12GraphicsCommandList* a_listB, int 
 	RecordLaneCopy(a_listB, lane, a_slot, a_destB, a_destState, lane.stagingB.get());
 }
 
-HRESULT CrossAdapterBridge::SignalConsumed(ID3D12CommandQueue* a_queueB)
+HRESULT CrossAdapterBridge::SignalConsumed(ID3D12CommandQueue* a_queueB, UINT a_slot)
 {
-	if (!active || !a_queueB)
+	if (!active || !a_queueB || a_slot >= kSlots)
 		return E_FAIL;
-	const HRESULT hr = a_queueB->Signal(consumedFenceB.get(), transferValue);
+	const HRESULT hr = a_queueB->Signal(consumedFenceB.get(), slotTransfer[a_slot]);
 	if (FAILED(hr))
 		Fail("consumed fence Signal", hr);
 	return hr;
@@ -2321,16 +2371,16 @@ void CrossAdapterBridge::MarkDisplayList(ID3D12GraphicsCommandList* a_listB, UIN
 		timerDisplay.Resolve(a_listB, a_slot);
 }
 
-HRESULT CrossAdapterBridge::SignalDisplayListDone(ID3D12CommandQueue* a_queueB)
+HRESULT CrossAdapterBridge::SignalDisplayListDone(ID3D12CommandQueue* a_queueB, UINT a_slot)
 {
-	if (!active || !a_queueB || !displayDoneFenceB)
+	if (!active || !a_queueB || !displayDoneFenceB || a_slot >= kSlots)
 		return S_OK;
 	const HRESULT hr = a_queueB->Signal(displayDoneFenceB.get(), ++displayDoneValue);
 	if (FAILED(hr)) {
 		Fail("display-list fence Signal", hr);
 		return hr;
 	}
-	slotDisplayDone[currentSlot] = displayDoneValue;
+	slotDisplayDone[a_slot] = displayDoneValue;
 	return S_OK;
 }
 
@@ -2338,6 +2388,7 @@ void CrossAdapterBridge::AddPresentBlock(double a_presentMs, double a_latencyWai
 {
 	if (!active)
 		return;
+	const std::lock_guard statsLock(statsMutex);
 	statPresentBlock.Add(a_presentMs);
 	statLatencyWait.Add(a_latencyWaitMs);
 }
@@ -2479,6 +2530,7 @@ void CrossAdapterBridge::LogStats()
 	const double elapsedMs = QpcMs(statLastLog, now, qpcFrequency);
 	if (elapsedMs < 10000.0)
 		return;
+	const std::lock_guard statsLock(statsMutex);
 
 	const double fps = static_cast<double>(statFrames) * 1000.0 / elapsedMs;
 	const double mbPerFrame = static_cast<double>(bytesPerFrame) / (1024.0 * 1024.0);
@@ -2514,11 +2566,12 @@ void CrossAdapterBridge::LogStats()
 			statUpsample.Mean(), statUpsample.max, statUpsampleEnd.Mean());
 	}
 
-	// Back-pressure on the render thread: while it sits here, the 3090 gets no new work.
-	REX::INFO("[FG-GPU1] render thread blocked: FFX Present avg {:.2f} ms max {:.2f} ms | latency wait avg {:.2f} ms "
+	// Back-pressure on the render thread: while it sits here, the 3090 gets no new work. With the display thread
+	// the display thread sits there instead, and the game thread's own wait is on the "display thread" line.
+	REX::INFO("[FG-GPU1] {} blocked: FFX Present avg {:.2f} ms max {:.2f} ms | latency wait avg {:.2f} ms "
 			  "max {:.2f} ms | D3D11 gate pending {}/{}",
-		statPresentBlock.Mean(), statPresentBlock.max, statLatencyWait.Mean(), statLatencyWait.max, statGatePending,
-		statGateCalls);
+		displayThread ? "display thread" : "render thread", statPresentBlock.Mean(), statPresentBlock.max,
+		statLatencyWait.Mean(), statLatencyWait.max, statGatePending, statGateCalls);
 
 	// bDirectGPUCopy: how many frames went straight into the display GPU's VRAM, and the guard's count.
 	if (directCopyTripped) {
@@ -2591,9 +2644,12 @@ void CrossAdapterBridge::Shutdown() noexcept
 	checkCpu = nullptr;
 	checkUploadA = nullptr;
 	bytesPerFrame = 0;
-	currentSlot = 0;
 	transferValue = 0;
 	slotTransfer = {};
+	slotLaneFrame = {};
+	slotLaneValue = {};
+	slotDirect = {};
+	slotLastLaneValue = {};
 	slotPresentQpc = {};
 	frameStarted = false;
 	frameSlot = 0;

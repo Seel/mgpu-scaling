@@ -183,6 +183,8 @@ void Upscaling::LoadSettings()
 	settings.extraFrameInFlight = ini.GetBoolValue(section, "bExtraFrameInFlight", false);
 	settings.directGpuCopy = ini.GetBoolValue(section, "bDirectGPUCopy", false);
 	settings.directGpuCopyRoute = std::clamp(static_cast<int>(ini.GetLongValue(section, "iDirectGPUCopyRoute", 0)), 0, 1);
+	// Hidden test switch: only in a hand-edited MGPUScaling.ini, for pacing A/B runs (plans/DISPLAY-THREAD.md).
+	settings.displayThread = ini.GetBoolValue(section, "bDisplayThread", true);
 
 	static bool loggedOnce = false;
 	if (!loggedOnce) {
@@ -994,8 +996,11 @@ void Upscaling::PostDisplay()
 		dx12SwapChain->TransferEarlyLanes(CrossAdapterBridge::LaneTiming::kHudless);
 		// With bEarlyUnpack the display GPU has the scene, depth and motion vectors queued now, so
 		// FSR 4.1 starts while this GPU is still drawing the UI. Otherwise it starts at Present.
-		if (frameUpscaled[fi])
+		// (In second-GPU mode the display thread queues it, right after those reads.)
+		if (frameUpscaled[fi]) {
 			SecondaryUpscale::GetSingleton()->BeginFrame(fi, frame.jitterX, frame.jitterY, frame.sharpness);
+			dx12SwapChain->StartUpscale(fi);
+		}
 		return;
 	}
 
@@ -1175,6 +1180,8 @@ struct SetUseDynamicResolutionViewportAsDefaultViewport
 			func(This, a_true);
 		}
 
+		if (!a_true)
+			gtt::At(gtt::Point::kImagespaceDone);
 		if (!a_true) {
 			// Imagespace just completed — capture HUDLess (pre-UI scene)
 			upscaling->imagespaceComplete = true;
@@ -1192,6 +1199,7 @@ struct DrawWorld_Forward
 {
 	static void thunk(void* a1)
 	{
+		gtt::At(gtt::Point::kWorld);
 		const gtt::Scope timing(gtt::Cat::kWorldHooks);
 		{
 			const gtt::Scope game(gtt::Cat::kGame);
@@ -1210,6 +1218,7 @@ struct DrawWorld_Reticle
 {
 	static void thunk(void* a1)
 	{
+		gtt::At(gtt::Point::kWorld);
 		const gtt::Scope timing(gtt::Cat::kWorldHooks);
 		auto upscaling = Upscaling::GetSingleton();
 		upscaling->PreAlpha();

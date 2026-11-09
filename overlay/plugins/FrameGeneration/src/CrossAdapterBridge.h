@@ -49,7 +49,13 @@
 // driver keeps it). A value missing where A wrote it means the block moved: frames go back through
 // system memory and frame generation is off for the rest of the session (DirectCopyTripped).
 //
-// Everything runs on the game's render thread (Present and the render hooks).
+// Threads. The render GPU's side (A: Transfer, TransferGroup, GateD3D11, the A-side statistics) runs on
+// the game's render thread (Present and the render hooks). The display GPU's side (B: Unpack,
+// UnpackGroup, WaitForLaneReads, the serialised path's calls, SignalDisplayListDone, MarkDisplayList) runs
+// on the display thread (DisplayThread.h) in second-GPU mode, or on the game's render thread when there is none, always
+// in frame order. The two sides share no "current frame": A records each frame's lanes per slot (frame
+// number, transfer values, path) and B reads the slot's record. That is safe because a slot is reused
+// only after the display side finished the frame that used it last (DisplayThread's back-pressure).
 // No method throws; failures are logged and reported through the return value.
 
 #include <d3d11_4.h>
@@ -58,6 +64,7 @@
 #include <winrt/base.h>
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -131,17 +138,33 @@ public:
 	[[nodiscard]] UINT SlotCount() const noexcept { return slotCount; }
 
 	// bDirectGPUCopy carries the frames (set up for every lane, guard not tripped).
-	[[nodiscard]] bool IsDirectCopy() const noexcept { return directCopy; }
+	[[nodiscard]] bool IsDirectCopy() const noexcept { return directCopy.load(std::memory_order_relaxed); }
 	// The guard found a VRAM block of the display GPU moved (or a Vulkan submission failed): frames cross
 	// through system memory again and frame generation stays off for the rest of the session.
-	[[nodiscard]] bool DirectCopyTripped() const noexcept { return directCopyTripped; }
+	[[nodiscard]] bool DirectCopyTripped() const noexcept { return directCopyTripped.load(std::memory_order_relaxed); }
 
 	// Once B's direct queue (the FFX game queue) exists. Enables its timestamps and the
 	// fence that tells the unpack when the previous frame's direct-queue work is done.
 	void SetDisplayQueue(ID3D12CommandQueue* a_queueB);
 
-	[[nodiscard]] bool IsActive() const noexcept { return active; }
+	[[nodiscard]] bool IsActive() const noexcept { return active.load(std::memory_order_relaxed); }
 	[[nodiscard]] bool IsAsyncUnpack() const noexcept { return asyncUnpack; }
+
+	// The frame number the render GPU's side gave the frame in a_slot (its latest Transfer/TransferGroup);
+	// 0 before the slot's first frame. Read on the game thread to hand a frame to the display side.
+	[[nodiscard]] UINT64 SlotFrame(UINT a_slot) const noexcept { return a_slot < kSlots ? slotTransfer[a_slot] : 0; }
+
+	// B's side and FFX's Present run on the display thread (only changes log wording).
+	void SetDisplayThread(bool a_on) noexcept { displayThread = a_on; }
+
+	// Called first by ReleaseDirectCopyForExit (process exit): stops the display thread, so nothing uses
+	// the VRAM blocks while they are released. Null by default.
+	using ExitCallback = void (*)() noexcept;
+	void SetExitCallback(ExitCallback a_callback) noexcept { exitCallback = a_callback; }
+	// Hooks the process exit (RtlExitUserProcess, TerminateProcess) so ReleaseDirectCopyForExit, and with it
+	// the exit callback, runs before Windows ends the other threads. Installed for bDirectGPUCopy anyway;
+	// the display thread asks for it too. False (logged) when this Windows build cannot be hooked safely.
+	bool HookProcessExit();
 
 	// Registers one per-frame input. a_sources[slot] (SlotCount() of them) are single-subresource
 	// textures on device A. With a_createMirror, same-sized textures are created on
@@ -171,17 +194,20 @@ public:
 	// After Transfer: B's copy queue unpacks every lane of a_slot as soon as it lands
 	// (mirrors, and a_backBuffer for a_backBufferLane), releases the staging slot to A,
 	// and a_queueB waits for the unpack. Call before executing the frame's direct list.
-	HRESULT Unpack(UINT a_slot, int a_backBufferLane, ID3D12Resource* a_backBuffer, ID3D12CommandQueue* a_queueB);
+	// a_frame: SlotFrame(a_slot) right after that Transfer (a check that the slot still holds that frame).
+	HRESULT Unpack(UINT a_slot, UINT64 a_frame, int a_backBufferLane, ID3D12Resource* a_backBuffer,
+		ID3D12CommandQueue* a_queueB);
 
 	// Early unpack (bEarlyUnpack): right after TransferGroup at a frame hook, B's copy queue is
 	// given the read of that group's lanes too, so it starts as soon as they land instead of
 	// at Present. Unpack then reads only what is left (the finished frame). No-op for kPresent,
-	// on the serialised path, or when no lane of that timing was sent this frame.
-	HRESULT UnpackGroup(UINT a_slot, LaneTiming a_timing);
+	// on the serialised path, or when no lane of that timing was sent for a_frame (SlotFrame(a_slot)
+	// right after that TransferGroup).
+	HRESULT UnpackGroup(UINT a_slot, UINT64 a_frame, LaneTiming a_timing);
 
 	// --- Serialised path (!IsAsyncUnpack) ---------------------------------------------
-	// a_queueB waits for the whole transfer of this frame.
-	HRESULT WaitTransfer(ID3D12CommandQueue* a_queueB);
+	// a_queueB waits for the whole transfer of a_slot's frame.
+	HRESULT WaitTransfer(ID3D12CommandQueue* a_queueB, UINT a_slot);
 
 	// On B's command list for this frame: staging -> mirror for every mirrored lane.
 	void RecordUnpack(ID3D12GraphicsCommandList* a_listB, UINT a_slot);
@@ -191,8 +217,8 @@ public:
 	void RecordUnpackTo(ID3D12GraphicsCommandList* a_listB, int a_lane, UINT a_slot,
 		ID3D12Resource* a_destB, D3D12_RESOURCE_STATES a_destState);
 
-	// After B executed the list that unpacked this frame.
-	HRESULT SignalConsumed(ID3D12CommandQueue* a_queueB);
+	// After B executed the list that unpacked a_slot's frame.
+	HRESULT SignalConsumed(ID3D12CommandQueue* a_queueB, UINT a_slot);
 
 	// --- Half-resolution depth (iHalfResDepthMV = 1) ------------------------------------
 	// Depth crosses PCIe at half resolution and B rebuilds it at a_width x a_height (R32_FLOAT)
@@ -212,10 +238,11 @@ public:
 	void RecordDepthUpsample(ID3D12GraphicsCommandList* a_listB, UINT a_slot);
 
 	// --- FSR 4.1 upscaling on B (async path) ------------------------------------------
-	// a_queue waits until B's copy queue has read these lanes of the frame being assembled.
+	// a_queue waits until B's copy queue has read these lanes of a_slot's frame.
 	// a_queued is false (and nothing is queued) while any of them has not been given to the copy
-	// queue yet this frame; the caller then tries again after Unpack at Present.
-	HRESULT WaitForLaneReads(ID3D12CommandQueue* a_queue, const int* a_lanes, size_t a_count, bool& a_queued);
+	// queue yet for that frame; the caller then tries again after Unpack at Present.
+	HRESULT WaitForLaneReads(ID3D12CommandQueue* a_queue, UINT a_slot, const int* a_lanes, size_t a_count,
+		bool& a_queued);
 
 	// CPU: the direct list that last used a_slot has finished (allocator reuse). Normally already true.
 	HRESULT WaitDisplayListDone(UINT a_slot);
@@ -226,11 +253,12 @@ public:
 	// Timestamp on the frame's direct list on B (kMarkListBegin / kMarkAfterUnpack / kMarkListEnd).
 	void MarkDisplayList(ID3D12GraphicsCommandList* a_listB, UINT a_slot, UINT a_mark);
 
-	// After the frame's direct list was executed on a_queueB.
-	HRESULT SignalDisplayListDone(ID3D12CommandQueue* a_queueB);
+	// After a_slot's frame's direct list was executed on a_queueB.
+	HRESULT SignalDisplayListDone(ID3D12CommandQueue* a_queueB, UINT a_slot);
 
-	// CPU time the render thread spent blocked in the FFX swap chain's Present and in
-	// the frame-latency wait after it. Both are back-pressure from the display GPU.
+	// CPU time the thread that presents (the render thread, or the display thread) spent blocked in the
+	// FFX swap chain's Present and in the frame-latency wait after it. Both are back-pressure from the
+	// display GPU.
 	void AddPresentBlock(double a_presentMs, double a_latencyWaitMs);
 
 	// After Present, before the game's D3D11 work for the next frame is recorded:
@@ -246,8 +274,9 @@ public:
 	void Shutdown() noexcept;
 
 	// The render thread holds this while it uses the bridge for a frame (DX12SwapChain::Present and
-	// TransferEarlyLanes), so ReleaseDirectCopyForExit, which runs on whichever thread ends the process,
-	// never lands in the middle of one. Uncontended in normal play.
+	// TransferEarlyLanes), and so does the display thread for B's side of a frame (never across FFX's
+	// Present), so ReleaseDirectCopyForExit, which runs on whichever thread ends the process, never lands in
+	// the middle of one. Held briefly; the two threads rarely meet on it.
 	[[nodiscard]] std::unique_lock<std::recursive_timed_mutex> LockFrame()
 	{
 		return std::unique_lock<std::recursive_timed_mutex>(frameMutex);
@@ -415,10 +444,10 @@ private:
 	HRESULT SubmitLane(Lane& a_lane, size_t a_laneIndex, UINT a_slot, UINT a_markBase, bool a_firstInPhase,
 		bool a_lastInPhase);
 
-	// First read of a frame on B's copy queue (at a hook or at Present): waits for the slot's
+	// First read of a_frame on B's copy queue (at a hook or at Present): waits for the slot's
 	// previous unpack, resets its allocator, queues the wait for the slot's previous direct list.
 	// Closes a read that an earlier frame started but never finished.
-	HRESULT BeginUnpack(UINT a_slot);
+	HRESULT BeginUnpack(UINT a_slot, UINT64 a_frame);
 	// One read list per lane on B's copy queue, each waiting for its own transfer value.
 	// a_markBase is kMarkWorld/kMarkHudless/kMarkPresent; a_resolve on the frame's last call.
 	HRESULT SubmitUnpackLanes(UINT a_slot, const size_t* a_order, size_t a_count, UINT a_markBase, bool a_resolve,
@@ -430,8 +459,10 @@ private:
 	HRESULT SubmitDepthUpsample(UINT a_slot, UINT64 a_frame, ID3D12CommandQueue* a_queueB);
 	void ResetUpsampler() noexcept;
 
-	bool active = false;
+	std::atomic<bool> active{ false };  // read by both threads; Fail on either turns it off
 	bool asyncUnpack = true;
+	bool displayThread = false;  // SetDisplayThread
+	ExitCallback exitCallback = nullptr;
 
 	winrt::com_ptr<ID3D12Device> deviceA;
 	winrt::com_ptr<ID3D12Device> deviceB;
@@ -470,13 +501,20 @@ private:
 	winrt::com_ptr<ID3D12Fence> copyDoneFenceA;
 	winrt::com_ptr<ID3D11Fence> copyDoneFence11;
 
-	HANDLE fenceEvent = nullptr;
+	HANDLE fenceEvent = nullptr;  // marks an initialised bridge (WaitCpu uses one event per thread)
 
 	UINT slotCount = 2;                                  // frames in flight (Initialize)
-	UINT currentSlot = 0;                                // slot of the latest Transfer
 	UINT64 transferValue = 0;                            // frame number of the latest Transfer
 	std::array<UINT64, kSlots> slotTransfer{};           // frame that last used each slot
 	std::array<LARGE_INTEGER, kSlots> slotPresentQpc{};  // CPU time Transfer was called for that frame
+
+	// What A sent for the frame in each slot, for B's side (which may run a frame or two behind A on the
+	// display thread): per lane the frame that sent it and its transfer value, the frame's path, and the
+	// last transfer value of the whole frame (serialised path).
+	std::array<std::array<UINT64, kMaxLanes>, kSlots> slotLaneFrame{};
+	std::array<std::array<UINT64, kMaxLanes>, kSlots> slotLaneValue{};
+	std::array<bool, kSlots> slotDirect{};
+	std::array<UINT64, kSlots> slotLastLaneValue{};
 
 	// Early transfer: the frame is started by the first hook that has data ready.
 	bool frameStarted = false;                          // a frame hook ran before Present
@@ -496,10 +534,10 @@ private:
 	// bDirectGPUCopy
 	static constexpr UINT64 kCheckStride = 256;  // per lane and slot in the upload buffer; also the space behind the data
 	std::recursive_timed_mutex frameMutex;  // LockFrame / ReleaseDirectCopyForExit
-	bool directCopy = false;         // lanes cross through B's VRAM blocks (all set up, guard not tripped)
+	std::atomic<bool> directCopy{ false };         // lanes cross through B's VRAM blocks (all set up, guard not tripped)
 	DirectRoute directRoute = DirectRoute::kNone;  // B's side of it, chosen in Initialize
-	bool directCopyTripped = false;  // the guard tripped this session
-	bool frameDirect = false;        // the path of the frame being assembled, fixed in PrepareFrame
+	std::atomic<bool> directCopyTripped{ false };  // the guard tripped this session (A's check or B's Vulkan submission)
+	bool frameDirect = false;        // the path of the frame being assembled, fixed in PrepareFrame (A; B reads slotDirect)
 	UINT64 peerValue = 0;            // PeerCopy::Fence() values: landed/copied, two per lane per frame
 	winrt::com_ptr<ID3D12Resource> checkUploadA;  // A: the check values A copies behind each lane's data
 	UINT64* checkCpu = nullptr;                   // its persistent mapping
@@ -510,7 +548,10 @@ private:
 	GpuTimer timerCopyB;    // display GPU copy queue (async unpack): two marks per phase, like timerCopyA
 	GpuTimer timerDisplay;  // display GPU direct queue: list begin, after unpack, list end
 
-	// Statistics since the last LogStats.
+	// Statistics since the last LogStats. The ones both threads add to (present block, latency wait, submit
+	// time, CPU waits) are guarded by statsMutex, which LogStats also holds; the rest are A's (CollectTimings
+	// reads a slot's B timestamps only after the display side finished that slot's frame).
+	std::mutex statsMutex;
 	UINT64 statFrames = 0;
 	Average statCopyA;        // ms, render GPU copy (all lanes)
 	Average statUnpack;       // ms, display GPU unpack (copy queue, or the serialised part of the direct list)

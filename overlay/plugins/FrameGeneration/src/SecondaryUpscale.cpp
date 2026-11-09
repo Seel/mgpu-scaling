@@ -535,13 +535,12 @@ bool SecondaryUpscale::BindLanes(int a_sceneLane, int a_depthLane, int a_motionL
 
 void SecondaryUpscale::Fail(const char* a_reason)
 {
-	if (!failed)
+	// Once failed, nothing reads pending/submitted any more (Ready() is false); they are left alone, since
+	// with the display thread the game thread may be writing its own slot's entries right now.
+	if (!failed.exchange(true))
 		REX::CRITICAL("[FSR4] {}; upscaling on the display GPU is off for this session (frames are shown at the render "
 					  "resolution until a restart, without frame generation)",
 			a_reason);
-	failed = true;
-	pending = {};
-	submitted = {};
 }
 
 void SecondaryUpscale::BeginFrame(UINT a_slot, float a_jitterX, float a_jitterY, float a_sharpness)
@@ -556,9 +555,16 @@ void SecondaryUpscale::BeginFrame(UINT a_slot, float a_jitterX, float a_jitterY,
 	p.cameraNear = *(float*)REL::ID({ 57985, 2712882, 2712882 }).address();
 	p.cameraFar = *(float*)REL::ID({ 958877, 2712883, 2712883 }).address();
 	p.fovY = FidelityFX::VerticalFov();  // latched in the world pass
+	QueryPerformanceCounter(&p.qpc);
 
 	pending[a_slot] = true;
 	submitted[a_slot] = false;
+}
+
+void SecondaryUpscale::Submit(UINT a_slot)
+{
+	if (!Ready() || a_slot >= kSlots || !pending[a_slot])
+		return;
 	TrySubmit(a_slot);
 }
 
@@ -579,7 +585,7 @@ bool SecondaryUpscale::TrySubmit(UINT a_slot)
 	auto bridge = CrossAdapterBridge::GetSingleton();
 	const int needed[] = { sceneLane, depthLane, motionLane };
 	bool queued = false;
-	HRESULT hr = bridge->WaitForLaneReads(queue, needed, std::size(needed), queued);
+	HRESULT hr = bridge->WaitForLaneReads(queue, a_slot, needed, std::size(needed), queued);
 	if (FAILED(hr)) {
 		Fail("waiting for the lane reads");
 		return false;
@@ -619,20 +625,20 @@ bool SecondaryUpscale::TrySubmit(UINT a_slot)
 	};
 	list->ResourceBarrier(4, before);
 
-	LARGE_INTEGER now{};
+	// The frame time between the frames' PostDisplay on the game thread, not between these submissions:
+	// on the display thread they can be queued later and in bursts.
+	const auto& p = params[a_slot];
 	LARGE_INTEGER frequency{};
-	QueryPerformanceCounter(&now);
 	QueryPerformanceFrequency(&frequency);
 	const double deltaMs = lastDispatch.QuadPart ?
-	                           static_cast<double>(now.QuadPart - lastDispatch.QuadPart) * 1000.0 / static_cast<double>(frequency.QuadPart) :
+	                           static_cast<double>(p.qpc.QuadPart - lastDispatch.QuadPart) * 1000.0 / static_cast<double>(frequency.QuadPart) :
 	                           0.0;
-	lastDispatch = now;
+	lastDispatch = p.qpc;
 	// History is only valid across consecutive upscaled frames (menus and loading render natively).
 	const bool reset = !lastFrameUpscaled || deltaMs <= 0.0 || deltaMs > 250.0;
 	if (reset)
 		++statResets;
 
-	const auto& p = params[a_slot];
 	ffx::DispatchDescUpscale dispatch{};
 	dispatch.commandList = list.get();
 	dispatch.color = ffxApiGetResourceDX12(scene, FFX_API_RESOURCE_STATE_COMPUTE_READ);

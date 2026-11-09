@@ -1,7 +1,10 @@
 # Plan: give Fallout 4's game thread its time back
 
 Status (2026-11-09): **phase 1 done** (built, run in game three ways, results below); phase 0 is the
-user's (power plan still Balanced in all three runs); **phase 2, the display thread, is next**.
+user's (power plan still Balanced in all three runs); **phase 2, the display thread, is done**: at the
+measured spot the game now runs at the 71 cap (66 before) with ~4.9 ms of slack on the game thread
+(DISPLAY-THREAD.md, "Result"). It is always on in second-GPU mode; phase 3 is next if needed. Open since: some sessions run slow
+after a load screen ([SLOW-SESSIONS.md](SLOW-SESSIONS.md)), which comes first.
 Supersedes the order in [UI-TILES.md](UI-TILES.md) and [DISPLAY-THREAD.md](DISPLAY-THREAD.md): the display
 thread comes first now.
 
@@ -165,6 +168,12 @@ second-GPU only); the 3090 presents to the 9060's monitor through Windows' cross
 
 ## Phase 2: the display thread ([DISPLAY-THREAD.md](DISPLAY-THREAD.md))
 
+**Done 2026-11-09**, always on in second-GPU mode with FSR3 frame generation (no setting). Result at
+the measured spot: 71.0 game fps (the cap; was 66.2), game thread 14.09 ms/frame with 0.00 ms waiting
+for the display thread, MGPU Scaling's work on it 0.72 ms (was 1.03). It also moves two items listed under phase 3 below: B's early unpack submissions (world
+hooks, PostDisplay) and the FSR 4.1 dispatch (PostDisplay) are queued to the display thread, so those
+hooks keep only the D3D11 work and side A's copies.
+
 Moves the display GPU's half of each frame (unpack submission, the direct list with the FSR 4.1
 composite and FFX's prepare, and FFX's `Present`) to a thread of its own. The game thread hands over a
 `FramePacket` and returns; it waits only when it runs more frames ahead than the slots allow.
@@ -235,7 +244,7 @@ a probe: does the provider accept `numGeneratedFrames = 2`?
 |---|---|---|---|---|
 | Phase 0 | user | minutes | open (Balanced in all runs) | unknown; shows in "the rest, busy" |
 | Phase 1 | code | small | **done** | none (measurement) |
-| Phase 2 | code | large (DISPLAY-THREAD.md) | **next** | -3.2 ms/frame (the FFX spin) + part of our Present: ~66 fps → the 71 cap |
+| Phase 2 | code | large (DISPLAY-THREAD.md) | **done: 66 -> 71 fps (the cap)** | -3.2 ms/frame (the FFX spin) + part of our Present: ~66 fps → the 71 cap |
 | Phase 3 | code | medium | after 2 | up to ~-0.7 ms/frame |
 | Phase 4 | user + numbers | varies | as needed | the game's own 9-10 ms; matters in busier places |
 | Phase 5 | probe, then code | medium | optional | none on the game thread; smoother output in dips |
