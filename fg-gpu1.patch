@@ -360,7 +360,7 @@ index 0000000..7e1cb91
 +}
 diff --git a/package/MCM/Config/MGPUScaling/config.json b/package/MCM/Config/MGPUScaling/config.json
 new file mode 100644
-index 0000000..12b38c3
+index 0000000..934f569
 --- /dev/null
 +++ b/package/MCM/Config/MGPUScaling/config.json
 @@ -0,0 +1,428 @@
@@ -466,7 +466,7 @@ index 0000000..12b38c3
 +					"id": "bDisableInMenus:FrameGeneration",
 +					"text": "Disable in Menus",
 +					"type": "switcher",
-+					"help": "Disables frame generation when menus (Pip-Boy, etc.) are open. Reduces interpolation artifacts in menus but causes a brief hitch on menu open/close. Takes effect immediately. (Default: On)",
++					"help": "Disables frame generation when menus are open or the game is paused (pause menu, Pip-Boy, etc.). Reduces interpolation artifacts in menus but causes a brief hitch on menu open/close. With FSR 4.1 on the second GPU, the Pip-Boy, containers, terminals, barter, examine and loading screens never get frame generation (rendered natively). Takes effect immediately. (Default: On)",
 +					"valueOptions": {
 +						"sourceType": "ModSettingBool"
 +					}
@@ -794,10 +794,10 @@ index 0000000..12b38c3
 +}
 diff --git a/package/MCM/Config/MGPUScaling/settings.ini b/package/MCM/Config/MGPUScaling/settings.ini
 new file mode 100644
-index 0000000..53872a7
+index 0000000..1892155
 --- /dev/null
 +++ b/package/MCM/Config/MGPUScaling/settings.ini
-@@ -0,0 +1,162 @@
+@@ -0,0 +1,164 @@
 +; MGPU Scaling: shipped defaults. MCM (MGPU Scaling) writes your changes to
 +; Data\MCM\Settings\MGPUScaling.ini, which overrides this file; set keys there by hand too.
 +; On the first start without that file, the plugin copies your settings from the old
@@ -813,7 +813,9 @@ index 0000000..53872a7
 +; Default: true
 +bFrameLimitMode = 1
 +
-+; Disable frame generation in menus (Pip-Boy, etc.) to avoid interpolation artifacts (can be toggled mid-game)
++; Disable frame generation in menus and while the game is paused (pause menu, Pip-Boy, etc.) to avoid
++; interpolation artifacts (can be toggled mid-game). With FSR 4.1 on the second GPU, the Pip-Boy, containers,
++; terminals, barter, examine and loading screens are rendered natively and never get frame generation.
 +; Default: true
 +bDisableInMenus = 1
 +
@@ -4379,7 +4381,7 @@ index 81be80f..cac2277 100644
  		auto dlssg = StreamlineFG::GetSingleton();
  		dlssg->LoadInterposer();
 diff --git a/plugins/FrameGeneration/src/DX12SwapChain.cpp b/plugins/FrameGeneration/src/DX12SwapChain.cpp
-index e10d528..00c172d 100644
+index e10d528..e542f1f 100644
 --- a/plugins/FrameGeneration/src/DX12SwapChain.cpp
 +++ b/plugins/FrameGeneration/src/DX12SwapChain.cpp
 @@ -1,11 +1,18 @@
@@ -4794,7 +4796,7 @@ index e10d528..00c172d 100644
  	// For DLSS-G: generate UI extraction buffer, then present the HUDLess (clean scene)
  	// to the swap chain instead of the full frame. DLSS-G warps whatever is in the swap chain,
  	// so presenting HUDLess prevents UI from being warped. UIColorAndAlpha tells DLSS-G
-@@ -239,50 +515,286 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
+@@ -239,50 +515,306 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
  			d3d11Context->CopyResource(swapChainBufferWrapped[frameIndex]->resource11, swapChainBufferProxy->resource.get());
  	}
  
@@ -4833,18 +4835,38 @@ index e10d528..00c172d 100644
 +		if (threaded)
 +			bridgeLock.unlock();
 +	}
++
++	auto upscaling = Upscaling::GetSingleton();
++	upscaling->ReloadSettingsIfNeeded();
  
 -	// New frame, reset
 -	DX::ThrowIfFailed(commandAllocators[frameIndex]->Reset());
 -	DX::ThrowIfFailed(commandLists[frameIndex]->Reset(commandAllocators[frameIndex].get(), nullptr));
-+	auto upscaling = Upscaling::GetSingleton();
-+	upscaling->ReloadSettingsIfNeeded();
-+
 +	bool useFrameGenerationThisFrame = false;
 +	if (auto main = RE::Main::GetSingleton()) {
 +		if (auto ui = RE::UI::GetSingleton()) {
-+			bool menuBlock = upscaling->settings.disableInMenus && main->inMenuMode;
-+			useFrameGenerationThisFrame = upscaling->settings.frameGenerationMode && main->gameActive && !menuBlock && !ui->movementToDirectionalCount;
++			// The game's three menu states: a menu in menu mode, the game paused (gameActive false: pause
++			// menu, Pip-Boy, map), a menu that turns movement keys into menu navigation. bDisableInMenus
++			// covers all three, so 0 keeps frame generation on through them. In second-GPU FSR 4.1 mode the
++			// frames the upscaler renders natively (Pip-Boy, containers, loading...) still skip it below.
++			const bool inMenuMode = main->inMenuMode;
++			const bool paused = !main->gameActive;
++			const bool directional = ui->movementToDirectionalCount != 0;
++			const bool menuBlock = upscaling->settings.disableInMenus && (inMenuMode || paused || directional);
++			useFrameGenerationThisFrame = upscaling->settings.frameGenerationMode && !menuBlock;
++
++			static int lastMenuState = -1;
++			static int menuStateLines = 0;
++			const int menuState = (inMenuMode ? 1 : 0) | (paused ? 2 : 0) | (directional ? 4 : 0) |
++			                      (upscaling->settings.disableInMenus ? 8 : 0);
++			if (menuState != lastMenuState && menuStateLines < 500) {
++				REX::INFO("[FG-GPU1] menu state: inMenuMode={} paused={} movementToDirectional={}, bDisableInMenus={} -> {}",
++					inMenuMode, paused, directional, upscaling->settings.disableInMenus,
++					menuBlock ? "frame generation off" : "frame generation allowed");
++				lastMenuState = menuState;
++				if (++menuStateLines == 500)
++					REX::INFO("[FG-GPU1] menu state: 500 changes logged, no more this session");
++			}
 +		}
 +	}
 +	packet.wantFrameGeneration = useFrameGenerationThisFrame;
@@ -4854,7 +4876,8 @@ index e10d528..00c172d 100644
 +	packet.ffx.sendHudlessFrame = upscaling->settings.sendHudlessFrame;
 +	if (upscaling->activeFrameGenType == Upscaling::FrameGenType::kFSR3)
 +		FidelityFX::CaptureGameState(packet.ffx);
-+
+ 
+-	// Transfer frame to swap chain buffer
 +	// Fix FPS cap being e.g. 55 instead of 60
 +	if (!upscaling->highFPSPhysicsFixLoaded && SyncInterval > 0)
 +		SyncInterval = 1;
@@ -4891,8 +4914,7 @@ index e10d528..00c172d 100644
 +	}
 +	if (!handedOver && !dropped)
 +		useFrameGenerationThisFrame = PresentDisplaySide(packet);
- 
--	// Transfer frame to swap chain buffer
++
 +	// Diagnostics: the swap chain counts every Present, including the frames FSR3 inserts,
 +	// so this is the only place that shows whether frame generation actually doubles.
  	{
@@ -5103,7 +5125,7 @@ index e10d528..00c172d 100644
  	if (upscaling->activeFrameGenType == Upscaling::FrameGenType::kDLSSG) {
  		auto dlssg = StreamlineFG::GetSingleton();
  
-@@ -332,11 +844,11 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
+@@ -332,11 +864,11 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
  		camera.posZ = camState.posAdjust.z;
  
  		dlssg->Present(
@@ -5120,7 +5142,7 @@ index e10d528..00c172d 100644
  			screenSize, jitter,
  			cameraNear, cameraFar, camera);
  
-@@ -358,23 +870,56 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
+@@ -358,23 +890,56 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
  			xessFrameId++;
  		}
  	} else {
@@ -5181,7 +5203,7 @@ index e10d528..00c172d 100644
  
  		// NOTE: Resetting commandAllocators[tagListIdx] here without an explicit GPU fence wait.
  		// This is safe in practice because the tag list from the previous frame was submitted
-@@ -418,9 +963,9 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
+@@ -418,9 +983,9 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
  
  		xess->TagResources(xessFrameId - 1,
  			commandLists[tagListIdx].get(),
@@ -5194,7 +5216,7 @@ index e10d528..00c172d 100644
  			screenSize, jitterNorm,
  			deltaMs, viewMat, projMat, false);
  
-@@ -433,19 +978,58 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
+@@ -433,19 +998,58 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
  	if (isDLSSGFrame) StreamlineFG::GetSingleton()->SetPCLMarker(sl::PCLMarker::eRenderSubmitEnd);
  	if (isXeSSFrame) XeSSFG::GetSingleton()->SetMarker(XELL_RENDERSUBMIT_END, xessFrameId - 1);
  
@@ -5258,7 +5280,7 @@ index e10d528..00c172d 100644
  
  	if (isDLSSGFrame) StreamlineFG::GetSingleton()->SetPCLMarker(sl::PCLMarker::ePresentEnd);
  	if (isXeSSFrame) XeSSFG::GetSingleton()->SetMarker(XELL_PRESENT_END, xessFrameId - 1);
-@@ -454,25 +1038,31 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
+@@ -454,25 +1058,31 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
  	// was created without DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT —
  	// FSR3/DLSS-G wrapped swap chains manage latency internally)
  	auto frameLatencyWaitableObject = swapChain->GetFrameLatencyWaitableObject();
@@ -5307,7 +5329,7 @@ index e10d528..00c172d 100644
  }
  
  HRESULT DX12SwapChain::GetDevice(REFIID uuid, void** ppDevice)
-@@ -485,6 +1075,124 @@ HRESULT DX12SwapChain::GetDevice(REFIID uuid, void** ppDevice)
+@@ -485,6 +1095,124 @@ HRESULT DX12SwapChain::GetDevice(REFIID uuid, void** ppDevice)
  	return swapChain->GetDevice(uuid, ppDevice);
  }
  
@@ -5432,7 +5454,7 @@ index e10d528..00c172d 100644
  WrappedResource::WrappedResource(D3D11_TEXTURE2D_DESC a_texDesc, ID3D11Device5* a_d3d11Device, ID3D12Device* a_d3d12Device)
  {
  	// Create D3D11 shared texture directly instead of wrapping D3D12 resource
-@@ -614,7 +1322,13 @@ HRESULT STDMETHODCALLTYPE DXGISwapChainProxy::GetFullscreenState(_Out_opt_ BOOL*
+@@ -614,7 +1342,13 @@ HRESULT STDMETHODCALLTYPE DXGISwapChainProxy::GetFullscreenState(_Out_opt_ BOOL*
  
  HRESULT STDMETHODCALLTYPE DXGISwapChainProxy::GetDesc(_Out_ DXGI_SWAP_CHAIN_DESC* pDesc)
  {
@@ -11986,10 +12008,10 @@ index 0000000..1a8100c
 +	void OnDataLoaded();
 +}
 diff --git a/plugins/Upscaling/src/Upscaling.cpp b/plugins/MGPUScaling/src/upscaler/Upscaling.cpp
-similarity index 89%
+similarity index 87%
 copy from plugins/Upscaling/src/Upscaling.cpp
 copy to plugins/MGPUScaling/src/upscaler/Upscaling.cpp
-index b9d8e3c..b933947 100644
+index b9d8e3c..9140625 100644
 --- a/plugins/Upscaling/src/Upscaling.cpp
 +++ b/plugins/MGPUScaling/src/upscaler/Upscaling.cpp
 @@ -3,8 +3,31 @@
@@ -12213,27 +12235,77 @@ index b9d8e3c..b933947 100644
  
  		static auto renderTargetManager = Util::RenderTargetManager_GetSingleton();
  
-@@ -371,11 +409,15 @@ void Upscaling::LoadSettings()
+@@ -371,14 +409,21 @@ void Upscaling::LoadSettings()
  {
  	CSimpleIniA ini;
  	ini.SetUnicode();
 -	ini.LoadFile("Data\\MCM\\Settings\\Upscaling.ini");
+-
+-	settings.upscaleMethodPreference = static_cast<uint>(ini.GetLongValue("Settings", "iUpscaleMethodPreference", 2));
+-	settings.qualityMode = static_cast<uint>(ini.GetLongValue("Settings", "iQualityMode", 1));
+-	settings.sharpness = std::clamp(static_cast<float>(ini.GetDoubleValue("Settings", "fSharpness", 0.5)), 0.0f, 1.0f);
+-
+-	REX::INFO("[SETTINGS] Loaded: upscaleMethod={}, qualityMode={}, sharpness={:.2f}",
+-		settings.upscaleMethodPreference, settings.qualityMode, settings.sharpness);
 +	// Shipped defaults first, then the user's MCM changes (the frame-generation part reads the same
 +	// section the same way to size its buffers for kSecondaryGPU).
 +	mgpu::LoadSettings(ini);
 +	const char* section = mgpu::kUpscalingSection;
- 
--	settings.upscaleMethodPreference = static_cast<uint>(ini.GetLongValue("Settings", "iUpscaleMethodPreference", 2));
--	settings.qualityMode = static_cast<uint>(ini.GetLongValue("Settings", "iQualityMode", 1));
--	settings.sharpness = std::clamp(static_cast<float>(ini.GetDoubleValue("Settings", "fSharpness", 0.5)), 0.0f, 1.0f);
++
 +	settings.upscaleMethodPreference = std::min(static_cast<uint>(ini.GetLongValue(section, "iUpscaleMethodPreference", 2)),
 +		static_cast<uint>(UpscaleMethod::kSecondaryGPU));
 +	settings.qualityMode = static_cast<uint>(ini.GetLongValue(section, "iQualityMode", 1));
 +	settings.sharpness = std::clamp(static_cast<float>(ini.GetDoubleValue(section, "fSharpness", 0.5)), 0.0f, 1.0f);
++	// Hidden test switch: only in a hand-edited MGPUScaling.ini. 0 keeps upscaling (and with it, in second-GPU
++	// mode, frame generation) on in the Pip-Boy, examine, loading, terminal, container and barter menus.
++	settings.nativeInMenus = ini.GetBoolValue(section, "bNativeInMenus", true);
++
++	REX::INFO("[SETTINGS] Loaded: upscaleMethod={}, qualityMode={}, sharpness={:.2f}, nativeInMenus={}",
++		settings.upscaleMethodPreference, settings.qualityMode, settings.sharpness, settings.nativeInMenus);
+ }
  
- 	REX::INFO("[SETTINGS] Loaded: upscaleMethod={}, qualityMode={}, sharpness={:.2f}",
- 		settings.upscaleMethodPreference, settings.qualityMode, settings.sharpness);
-@@ -945,6 +987,11 @@ Upscaling::UpscaleMethod Upscaling::GetUpscaleMethod(bool a_checkMenu)
+ void Upscaling::OnDataLoaded()
+@@ -932,19 +977,43 @@ Upscaling::UpscaleMethod Upscaling::GetUpscaleMethod(bool a_checkMenu)
+ 
+ 	static auto ui = RE::UI::GetSingleton();
+ 
+-	// Disable the upscaling method when certain menus are open
+-	if (a_checkMenu){
+-		if (ui->GetMenuOpen("ExamineMenu")
+-			|| ui->GetMenuOpen("PipboyMenu")
+-			|| ui->GetMenuOpen("LoadingMenu")
+-			|| ui->GetMenuOpen("TerminalMenu")
+-			|| ui->GetMenuOpen("ContainerMenu")
+-			|| ui->GetMenuOpen("BarterMenu"))
++	// Disable the upscaling method when certain menus are open (they draw their own 3D during the UI pass).
++	// bNativeInMenus = 0 (hidden test switch) keeps upscaling on through them.
++	if (a_checkMenu) {
++		static constexpr const char* kNativeMenus[] = { "ExamineMenu", "PipboyMenu", "LoadingMenu", "TerminalMenu",
++			"ContainerMenu", "BarterMenu" };
++		const char* openMenu = nullptr;
++		for (const char* menu : kNativeMenus) {
++			if (ui->GetMenuOpen(menu)) {
++				openMenu = menu;
++				break;
++			}
++		}
++
++		static const char* lastOpenMenu = nullptr;
++		static int menuLines = 0;
++		if (openMenu != lastOpenMenu && menuLines < 500) {
++			if (openMenu)
++				REX::INFO("[UPSCALE] {} open: {}", openMenu,
++					settings.nativeInMenus ? "rendering natively" : "upscaling kept on (bNativeInMenus = 0)");
++			else
++				REX::INFO("[UPSCALE] {} closed", lastOpenMenu);
++			lastOpenMenu = openMenu;
++			if (++menuLines == 500)
++				REX::INFO("[UPSCALE] menu changes: 500 logged, no more this session");
++		}
++
++		if (openMenu && settings.nativeInMenus)
+ 			return UpscaleMethod::kDisabled;
+ 	}
  
  	UpscaleMethod currentUpscaleMethod = (UpscaleMethod)settings.upscaleMethodPreference;
  
@@ -12245,7 +12317,7 @@ index b9d8e3c..b933947 100644
  	// If DLSS is not available, default to FSR
  	if (!streamline->featureDLSS && currentUpscaleMethod == UpscaleMethod::kDLSS) {
  		static bool loggedDLSSFallback = false;
-@@ -968,7 +1015,7 @@ Upscaling::UpscaleMethod Upscaling::GetUpscaleMethod(bool a_checkMenu)
+@@ -968,7 +1037,7 @@ Upscaling::UpscaleMethod Upscaling::GetUpscaleMethod(bool a_checkMenu)
  
  	static bool loggedOnce = false;
  	if (!loggedOnce && !a_checkMenu) {
@@ -12254,7 +12326,7 @@ index b9d8e3c..b933947 100644
  			static_cast<uint>(currentUpscaleMethod), settings.upscaleMethodPreference, enbLoaded, streamline->featureDLSS);
  		loggedOnce = true;
  	}
-@@ -993,7 +1040,7 @@ void Upscaling::CheckResources()
+@@ -993,7 +1062,7 @@ void Upscaling::CheckResources()
  
  	// Detect when upscaling method changes and manage resources accordingly
  	if (previousUpscaleMethodNoMenu != upscaleMethodNoMenu) {
@@ -12263,7 +12335,7 @@ index b9d8e3c..b933947 100644
  			static_cast<uint>(previousUpscaleMethodNoMenu), static_cast<uint>(upscaleMethodNoMenu));
  		// Clean up resources from the previous upscaling method
  		if (previousUpscaleMethodNoMenu == UpscaleMethod::kDisabled)
-@@ -1017,7 +1064,7 @@ ID3D11ComputeShader* Upscaling::GetDilateMotionVectorCS()
+@@ -1017,7 +1086,7 @@ ID3D11ComputeShader* Upscaling::GetDilateMotionVectorCS()
  {
  	if (!dilateMotionVectorCS) {
  		REX::DEBUG("Compiling DilateMotionVectorCS.hlsl");
@@ -12272,7 +12344,7 @@ index b9d8e3c..b933947 100644
  	}
  	return dilateMotionVectorCS.get();
  }
-@@ -1026,7 +1073,7 @@ ID3D11ComputeShader* Upscaling::GetOverrideLinearDepthCS()
+@@ -1026,7 +1095,7 @@ ID3D11ComputeShader* Upscaling::GetOverrideLinearDepthCS()
  {
  	if (!overrideLinearDepthCS) {
  		REX::DEBUG("Compiling OverrideLinearDepthCS.hlsl");
@@ -12281,7 +12353,7 @@ index b9d8e3c..b933947 100644
  	}
  	return overrideLinearDepthCS.get();
  }
-@@ -1035,7 +1082,7 @@ ID3D11ComputeShader* Upscaling::GetOverrideDepthCS()
+@@ -1035,7 +1104,7 @@ ID3D11ComputeShader* Upscaling::GetOverrideDepthCS()
  {
  	if (!overrideDepthCS) {
  		REX::DEBUG("Compiling OverrideDepthCS.hlsl");
@@ -12290,7 +12362,7 @@ index b9d8e3c..b933947 100644
  	}
  	return overrideDepthCS.get();
  }
-@@ -1044,7 +1091,7 @@ ID3D11PixelShader* Upscaling::GetBSImagespaceShaderSSLRRaytracing()
+@@ -1044,7 +1113,7 @@ ID3D11PixelShader* Upscaling::GetBSImagespaceShaderSSLRRaytracing()
  {
  	if (!BSImagespaceShaderSSLRRaytracing) {
  		REX::DEBUG("Compiling BSImagespaceShaderSSLRRaytracing.hlsl");
@@ -12299,7 +12371,7 @@ index b9d8e3c..b933947 100644
  	}
  	return BSImagespaceShaderSSLRRaytracing.get();
  }
-@@ -1129,7 +1176,8 @@ void Upscaling::UpdateUpscaling()
+@@ -1129,7 +1198,8 @@ void Upscaling::UpdateUpscaling()
  	// Example: 0.67 scale -> log2(0.67) = -0.58
  	float currentMipBias = std::log2f(resolutionScale);
  
@@ -12309,7 +12381,7 @@ index b9d8e3c..b933947 100644
  		currentMipBias -= 1.0f;
  
  	UpdateSamplerStates(currentMipBias);
-@@ -1168,14 +1216,65 @@ void Upscaling::UpdateUpscaling()
+@@ -1168,14 +1238,65 @@ void Upscaling::UpdateUpscaling()
  	Util::SetDynamicResolution(renderTargetManager, originalDynamicWidthRatio, originalDynamicHeightRatio,
  		originalDynamicWidthRatio != 1.0f || originalDynamicHeightRatio != 1.0f);
  
@@ -12375,17 +12447,17 @@ index b9d8e3c..b933947 100644
  	static auto rendererData = RE::BSGraphics::GetRendererData();
  	auto context = reinterpret_cast<ID3D11DeviceContext*>(rendererData->context);
  
-@@ -1322,3 +1421,5 @@ void Upscaling::PatchSSRShader()
+@@ -1322,3 +1443,5 @@ void Upscaling::PatchSSRShader()
  	// Replace the game's SSR pixel shader with our custom one that fixes scaled render targets
  	context->PSSetShader(GetBSImagespaceShaderSSLRRaytracing(), nullptr, 0);
  }
 +
 +}  // namespace up
 diff --git a/plugins/Upscaling/src/Upscaling.h b/plugins/MGPUScaling/src/upscaler/Upscaling.h
-similarity index 83%
+similarity index 82%
 copy from plugins/Upscaling/src/Upscaling.h
 copy to plugins/MGPUScaling/src/upscaler/Upscaling.h
-index d99a9c1..c89fc4f 100644
+index d99a9c1..617ba09 100644
 --- a/plugins/Upscaling/src/Upscaling.h
 +++ b/plugins/MGPUScaling/src/upscaler/Upscaling.h
 @@ -10,6 +10,12 @@
@@ -12401,7 +12473,7 @@ index d99a9c1..c89fc4f 100644
  const uint renderTargetsPatch[] = { 20, 57, 24, 25, 23, 58, 59, 28, 3, 9, 60, 61, 4, 29, 1, 36, 37, 22, 10, 11, 7, 8, 64, 14, 16 };
  
  /**
-@@ -64,18 +70,60 @@ public:
+@@ -64,20 +70,63 @@ public:
  	 */
  	enum class UpscaleMethod
  	{
@@ -12465,8 +12537,11 @@ index d99a9c1..c89fc4f 100644
 +		uint upscaleMethodPreference = (uint)UpscaleMethod::kDLSS; ///< Preferred upscaling method (3 = FSR 4.1 on the second GPU)
  		uint qualityMode = 1;									   ///< Quality mode: 0=Native AA, 1=Quality, 2=Balanced, 3=Performance, 4=Ultra Performance
  		float sharpness = 0.5f;									   ///< Post-upscale sharpening: 0.0=off, 1.0=max
++		bool nativeInMenus = true;								   ///< Render natively in menus with their own 3D (hidden test switch)
  	};
-@@ -85,7 +133,8 @@ public:
+ 
+ 	Settings settings;
+@@ -85,7 +134,8 @@ public:
  	/**
  	 * @brief Load settings from MCM configuration file
  	 *
@@ -12476,7 +12551,7 @@ index d99a9c1..c89fc4f 100644
  	 */
  	void LoadSettings();
  
-@@ -365,3 +414,5 @@ private:
+@@ -365,3 +415,5 @@ private:
  	winrt::com_ptr<ID3D11ComputeShader> overrideDepthCS;             ///< Depth copy shader
  	winrt::com_ptr<ID3D11PixelShader> BSImagespaceShaderSSLRRaytracing;  ///< Custom SSR shader
  };

@@ -100,7 +100,7 @@
 					"id": "bDisableInMenus:FrameGeneration",
 					"text": "Disable in Menus",
 					"type": "switcher",
-					"help": "Disables frame generation when menus (Pip-Boy, etc.) are open. Reduces interpolation artifacts in menus but causes a brief hitch on menu open/close. Takes effect immediately. (Default: On)",
+					"help": "Disables frame generation when menus are open or the game is paused (pause menu, Pip-Boy, etc.). Reduces interpolation artifacts in menus but causes a brief hitch on menu open/close. With FSR 4.1 on the second GPU, the Pip-Boy, containers, terminals, barter, examine and loading screens never get frame generation (rendered natively). Takes effect immediately. (Default: On)",
 					"valueOptions": {
 						"sourceType": "ModSettingBool"
 					}

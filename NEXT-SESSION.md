@@ -8,7 +8,57 @@ threaded optimization first), three small diagnostics to build first, and a 10-l
 test protocol. Latest build: `D:\fgb\MGPU-Scaling.zip` 18:17 (display thread always on in second-GPU
 mode, hidden `bDisplayThread = 0` ini switch for A/B, power-throttling opt-out, `system:`, `game thread
 phases:` and `threads:` lines). The user's HighFPSPhysicsFix ini now has `OneThreadWhileLoading=false`
-(18:20); they may want it back on for a new game.
+(18:20); they may want it back on for a new game. Newer build: 19:21, with test switches that keep frame
+generation on through menus, and through load screens as far as the loading-screen hook allows (next
+section).
+
+
+## Open: frame generation through menus; the workbench weapon model (2026-11-09 night)
+
+Build `D:\fgb\MGPU-Scaling.zip` 19:21. Made to test whether frame generation switching off and on at
+menu and load-screen transitions has anything to do with the slow state above. **Not run against the
+slow state yet**: with both switches below at 0, do the 10-load protocol of SLOW-SESSIONS.md.
+
+- `bDisableInMenus = 0` (`[FrameGeneration]`, MCM) now really keeps frame generation on in menus. It used
+  to cover only `Main::inMenuMode`; `Main::gameActive` (false while paused: pause menu, Pip-Boy, map) and
+  `UI::movementToDirectionalCount` (menus that take the movement keys) turned it off regardless
+  (DX12SwapChain.cpp, the game-thread FG decision). New line on every change of the three flags:
+  `[FG-GPU1] menu state: inMenuMode=.. paused=.. movementToDirectional=.., bDisableInMenus=.. -> ...`.
+- Hidden test switch `bNativeInMenus = 0` (`[Upscaling]`, not in MCM or the shipped ini; read again when
+  the pause menu closes) keeps upscaling on in the six menus FO4Upscaling renders natively: ExamineMenu,
+  PipboyMenu, LoadingMenu, TerminalMenu, ContainerMenu, BarterMenu (upscaler `GetUpscaleMethod`). In
+  second-GPU mode frame generation runs only on upscaled frames, so this is what keeps it on there.
+  `[UPSCALE] <menu> open: ...` / `closed` lines; the `[SETTINGS] Loaded:` line shows `nativeInMenus=`.
+  Default 1 = before. Why FO4Upscaling went native there is not written down anywhere (its repo is one
+  squashed commit); most likely because these menus draw their own 3D (Interface3D) during the UI pass,
+  with the jitter and render scale the upscaler set for the world still in place. community-shaders' FO4
+  upscaler draws those after the upscale at ratio 1 instead
+  (`research/repos/fo4-community-shaders/docs/deviations/Upscaling.md`, "Menus and offscreen cameras").
+
+**User's first look with both at 0: "doesn't seem so bad"**. One defect so far: the weapon models
+in the workbench (ExamineMenu) are a little fuzzy and **the world bleeds into them slightly**. The user is
+sure it is the upscaler, not frame generation. Not yet looked at: Pip-Boy screen, terminals, the
+container/barter item preview, the LoadingMenu hook (`LoadingMenu_Render_UpdateTemporalData` forces render
+scale 1 on every loading-screen frame, which now fights the upscaler there).
+
+Likely cause of the bleed (not confirmed): the examine model is drawn in the UI pass, after `PostDisplay`
+captured the scene and the blit filled the frame buffer with the stretched render-resolution scene. To the
+display GPU's `Composite` (`SecondaryUpscaleCS.hlsl`) it is therefore UI:
+`out = final + (upscaled - background) * (1 - alpha)`, with alpha the smallest coverage that explains
+`final - background`. An opaque model pixel whose colour is close to the stretched world behind it gets
+alpha < 1, so FSR 4.1's world detail is added into the weapon. Fuzziness: probably the model drawn with the
+world's jitter (per-frame sub-pixel shake), maybe also the bleed changing every frame.
+
+What to do:
+1. Confirm: a test build whose `Composite` treats any change as opaque (alpha = 1 where `final` differs
+   from `background`). If the bleed goes, it is the composite; if the weapon is still soft, look at jitter.
+2. Bleed: tell the composite where menu 3D is opaque, e.g. hook the Interface3D draw in the UI pass
+   (community-shaders hooks `DrawWorld::Render_UI`, `src/Render/TemporalRenderHooks.cpp`) and mark its
+   pixels (a coverage lane or stencil) so alpha = 1 there.
+3. Jitter: zero `BSGraphics::State` `offsetX/offsetY` around that draw and restore them after, the way the
+   LoadingMenu hook forces ratio 1.
+4. Then the other five menus; and once menus are proven good in game, drop `bNativeInMenus` (and the native
+   path) per the "drop superseded options" rule.
 
 
 ## Phase 2 done: the display thread (2026-11-09 afternoon)

@@ -6,6 +6,19 @@ Handoff for a fresh session. Read this first; it assumes no memory of the previo
 > lived in `fo4-fg-gpu1/`. It is now `Seel/mgpu-scaling`, with the same files at the root. Absolute
 > paths below (`D:\fgb`, `D:\fgh`, old `fo4-fg-gpu1\...` references) are kept as written.
 
+## 2026-11-09 (night): frame generation kept on through menus, for the slow-state test
+
+Before tackling the slow state, the user wanted to rule out frame generation switching off and on at
+menu closes. `bDisableInMenus = 0` did not keep it on: the game-thread decision also required
+`Main::gameActive` (false while paused) and `UI::movementToDirectionalCount == 0`, whatever the setting
+said. Now the setting covers all three. In second-GPU mode FSR 4.1 frames are the only ones frame
+generation can use, and the upscaler went native in six menus (Examine, Pip-Boy, Loading, Terminal,
+Container, Barter); hidden `bNativeInMenus = 0` keeps it upscaling there. Both log their transitions.
+Build 19:21. First look: fine except the workbench weapon model (fuzzy, the world bleeds into it; the
+upscaler, says the user). Details, likely cause (the composite treats the model as translucent UI) and
+the plan in NEXT-SESSION.md, "Open: frame generation through menus". The slow-state test with both at 0
+is still to do.
+
 ## 2026-11-09 (late evening): OneThreadWhileLoading=false run; plan for the next session
 
 18:21 (`D:\fgb\runs\20261109-182047-direct1-hdr`), `OneThreadWhileLoading=false`: no halving in a short run,

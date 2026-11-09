@@ -418,9 +418,12 @@ void Upscaling::LoadSettings()
 		static_cast<uint>(UpscaleMethod::kSecondaryGPU));
 	settings.qualityMode = static_cast<uint>(ini.GetLongValue(section, "iQualityMode", 1));
 	settings.sharpness = std::clamp(static_cast<float>(ini.GetDoubleValue(section, "fSharpness", 0.5)), 0.0f, 1.0f);
+	// Hidden test switch: only in a hand-edited MGPUScaling.ini. 0 keeps upscaling (and with it, in second-GPU
+	// mode, frame generation) on in the Pip-Boy, examine, loading, terminal, container and barter menus.
+	settings.nativeInMenus = ini.GetBoolValue(section, "bNativeInMenus", true);
 
-	REX::INFO("[SETTINGS] Loaded: upscaleMethod={}, qualityMode={}, sharpness={:.2f}",
-		settings.upscaleMethodPreference, settings.qualityMode, settings.sharpness);
+	REX::INFO("[SETTINGS] Loaded: upscaleMethod={}, qualityMode={}, sharpness={:.2f}, nativeInMenus={}",
+		settings.upscaleMethodPreference, settings.qualityMode, settings.sharpness, settings.nativeInMenus);
 }
 
 void Upscaling::OnDataLoaded()
@@ -974,14 +977,33 @@ Upscaling::UpscaleMethod Upscaling::GetUpscaleMethod(bool a_checkMenu)
 
 	static auto ui = RE::UI::GetSingleton();
 
-	// Disable the upscaling method when certain menus are open
-	if (a_checkMenu){
-		if (ui->GetMenuOpen("ExamineMenu")
-			|| ui->GetMenuOpen("PipboyMenu")
-			|| ui->GetMenuOpen("LoadingMenu")
-			|| ui->GetMenuOpen("TerminalMenu")
-			|| ui->GetMenuOpen("ContainerMenu")
-			|| ui->GetMenuOpen("BarterMenu"))
+	// Disable the upscaling method when certain menus are open (they draw their own 3D during the UI pass).
+	// bNativeInMenus = 0 (hidden test switch) keeps upscaling on through them.
+	if (a_checkMenu) {
+		static constexpr const char* kNativeMenus[] = { "ExamineMenu", "PipboyMenu", "LoadingMenu", "TerminalMenu",
+			"ContainerMenu", "BarterMenu" };
+		const char* openMenu = nullptr;
+		for (const char* menu : kNativeMenus) {
+			if (ui->GetMenuOpen(menu)) {
+				openMenu = menu;
+				break;
+			}
+		}
+
+		static const char* lastOpenMenu = nullptr;
+		static int menuLines = 0;
+		if (openMenu != lastOpenMenu && menuLines < 500) {
+			if (openMenu)
+				REX::INFO("[UPSCALE] {} open: {}", openMenu,
+					settings.nativeInMenus ? "rendering natively" : "upscaling kept on (bNativeInMenus = 0)");
+			else
+				REX::INFO("[UPSCALE] {} closed", lastOpenMenu);
+			lastOpenMenu = openMenu;
+			if (++menuLines == 500)
+				REX::INFO("[UPSCALE] menu changes: 500 logged, no more this session");
+		}
+
+		if (openMenu && settings.nativeInMenus)
 			return UpscaleMethod::kDisabled;
 	}
 

@@ -554,8 +554,28 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 	bool useFrameGenerationThisFrame = false;
 	if (auto main = RE::Main::GetSingleton()) {
 		if (auto ui = RE::UI::GetSingleton()) {
-			bool menuBlock = upscaling->settings.disableInMenus && main->inMenuMode;
-			useFrameGenerationThisFrame = upscaling->settings.frameGenerationMode && main->gameActive && !menuBlock && !ui->movementToDirectionalCount;
+			// The game's three menu states: a menu in menu mode, the game paused (gameActive false: pause
+			// menu, Pip-Boy, map), a menu that turns movement keys into menu navigation. bDisableInMenus
+			// covers all three, so 0 keeps frame generation on through them. In second-GPU FSR 4.1 mode the
+			// frames the upscaler renders natively (Pip-Boy, containers, loading...) still skip it below.
+			const bool inMenuMode = main->inMenuMode;
+			const bool paused = !main->gameActive;
+			const bool directional = ui->movementToDirectionalCount != 0;
+			const bool menuBlock = upscaling->settings.disableInMenus && (inMenuMode || paused || directional);
+			useFrameGenerationThisFrame = upscaling->settings.frameGenerationMode && !menuBlock;
+
+			static int lastMenuState = -1;
+			static int menuStateLines = 0;
+			const int menuState = (inMenuMode ? 1 : 0) | (paused ? 2 : 0) | (directional ? 4 : 0) |
+			                      (upscaling->settings.disableInMenus ? 8 : 0);
+			if (menuState != lastMenuState && menuStateLines < 500) {
+				REX::INFO("[FG-GPU1] menu state: inMenuMode={} paused={} movementToDirectional={}, bDisableInMenus={} -> {}",
+					inMenuMode, paused, directional, upscaling->settings.disableInMenus,
+					menuBlock ? "frame generation off" : "frame generation allowed");
+				lastMenuState = menuState;
+				if (++menuStateLines == 500)
+					REX::INFO("[FG-GPU1] menu state: 500 changes logged, no more this session");
+			}
 		}
 	}
 	packet.wantFrameGeneration = useFrameGenerationThisFrame;

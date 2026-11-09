@@ -472,8 +472,12 @@ plain GPU copy into an RGBA8 texture, so it needs an RGBA8 back buffer: under an
 frame is shown without frame generation instead (logged), not black. AMD lists FSR 4.1 at ~3.4 ms on
 a 9060 XT at 4K; a probe on this PC measured 3.3 ms.
 
-Menus the upscaler renders natively (Pip-Boy, containers, loading) are shown as rendered, without
-frame generation. If anything is missing (another `Upscaling.dll` installed, SDK 1.1.4, no FSR 4
+Menus the upscaler renders natively (Pip-Boy, examine, loading, terminals, containers, barter: they
+draw their own 3D during the UI pass) are shown as rendered, without frame generation. For tests only
+there is a hidden switch, not in MCM: `bNativeInMenus = 0` in the `[Upscaling]` section of
+`Data\MCM\Settings\MGPUScaling.ini` (read again when the pause menu closes) keeps upscaling, and so
+frame generation, on in those menus; their 3D may be drawn wrongly. `[UPSCALE] <menu> open/closed`
+lines log each of these menus. If anything is missing (another `Upscaling.dll` installed, SDK 1.1.4, no FSR 4
 provider), the log says why and the game renders at full resolution as before. An HDR back buffer
 no longer turns it off; see the next section.
 
