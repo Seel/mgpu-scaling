@@ -1,5 +1,31 @@
 # Next session: start here
 
+## Current focus: the CPU-bound game thread (2026-11-09)
+
+Plan: [plans/CPU-BOUND.md](plans/CPU-BOUND.md). The mod runs on Fallout 4's main thread and costs it
+~1.7-2.9 ms of a ~15 ms frame (mostly waiting in FFX's Present); the 3090 idles ~3 ms/frame. Order:
+Phase 0 the PC (power plan is Balanced after the reinstall; user), Phase 1 game-thread accounting
+(code), Phase 2 the display thread ([plans/DISPLAY-THREAD.md](plans/DISPLAY-THREAD.md), now before UI tiles).
+
+**Phase 1 is built** (`D:\fgb\MGPU-Scaling.zip`, 2026-11-09 01:07): the `[FG-GPU1] game thread: ...`
+line every 10 s and `[FG] D3D11 device flags from the game: ...` at start (README, "What to look for").
+Not run in game yet. Runs wanted, each ~60 s settled at one busy spot below the cap, logs kept with
+`tools/save-runs.ps1`:
+1. Current settings (second GPU, FSR 4.1, D3D12 direct copy, 3 frames in flight).
+2. Same spot, `bFrameGenerationMode = 0` (applies within a second): what frame generation costs the
+   game thread.
+3. `bFrameGenOnSecondaryGPU = 0` (restart): single-GPU frame generation on the 3090.
+4. Optional: the mod disabled, fps only (nothing to log).
+Then read: MGPU Scaling work + waiting vs the rest, the rest's busy vs frame time, the D3D11 flags.
+**Runs 1 and 2 done** (01:16-01:18, `D:\fgb\runs\20261109-runs1-2-fg-on-off`): FG costs the game thread
+~3.2 ms/frame spinning inside FFX's Present (66 fps vs the 71 cap with FG off); table in CPU-BOUND.md.
+**Run 3 done** (01:27-01:29, `D:\fgb\runs\20261109-run3-single-gpu`, FSR 3.1 on the 3090): single-GPU FG
+spins 8.7 ms/frame in FFX's Present (52 game / 104 presented fps vs 66 / 132 with the second GPU); the
+game's own CPU time is 8.8-9.7 ms in every run. Phase 1 is complete: **next is Phase 2, the display
+thread** ([plans/DISPLAY-THREAD.md](plans/DISPLAY-THREAD.md)). The user's settings must be back at
+`bFrameGenOnSecondaryGPU = 1`, `iUpscaleMethodPreference = 3` after run 3.
+Phase 0 (power plan etc.) between runs if the user changes it: note which run had which plan.
+
 ## D3D12 direct-copy route: works in game (2026-11-09 00:47-00:49)
 
 User's run with `iDirectGPUCopyRoute = 0`, 3090 preferred (log also shows the GPU-role fix's

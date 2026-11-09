@@ -55,7 +55,7 @@ to this repository they are at the root, and the paths below are relative to it.
 | `tools/save-runs.ps1` | Keeps each game run's `MGPUScaling.log`, `ReShade.log` and MCM settings in `D:\fgb\runs\<time>-direct<0|1>-<hdr|sdr>` for back-to-back A/B runs (the logs are overwritten on every start) |
 | `tools/p2p-probe/` | Standalone test bed for `bDirectGPUCopy`: can the 3090 write into the 9060's VRAM, how fast in every direction, how the 9060's D3D12 can read it, does the block move under VRAM pressure, and the mod's per-frame sequence 300 times; `--upload-heap` does it all with D3D12 GPU upload heaps and no Vulkan (Windows 11) |
 | `SESSION-NOTES.md` | Session handoff: measurements, findings, next steps |
-| `plans/` | Planned work not started yet: `UI-TILES.md` (freeze the HUD with a motion-vector mask, then send only the UI tiles of the finished frame), `DISPLAY-THREAD.md` (FFX Present on its own thread) |
+| `plans/` | Planned work not started yet: `CPU-BOUND.md` (give the game's main thread its time back: measure it, then the display thread first), `DISPLAY-THREAD.md` (FFX Present on its own thread), `UI-TILES.md` (freeze the HUD with a motion-vector mask, then send only the UI tiles of the finished frame) |
 | `.github/workflows/build.yml` | GitHub Actions build (manual only) |
 
 The changes:
@@ -264,6 +264,26 @@ One more line, from GPU timestamps on the 3090 itself:
   frame cap it is simply the headroom.
 - **frame from its first command to its end:** the 3090's time per frame once work arrives
   (includes gaps inside the frame where the CPU had not sent the next draws yet).
+
+One more line shows where the game's main thread spends each frame. Fallout 4 simulates and
+records its D3D11 frame on that one thread, and every per-frame call of this plugin runs there too
+(see [plans/CPU-BOUND.md](plans/CPU-BOUND.md)):
+
+```
+[FG-GPU1] game thread: 15.12 ms/frame (max 24.3), busy 12.41 | MGPU Scaling work 0.62 ms: Present 0.35, PostDisplay 0.12, world hooks 0.08, upscaler hooks 0.07 | MGPU Scaling waiting 2.51 ms: FFX Present 2.40 (busy 0.21), fence/latency/limiter waits 0.11 | the rest 12.00 ms (busy 11.60, waiting 0.40): the game, other plugins, the D3D11 driver | 662 frames, 9.0 hook calls/frame
+```
+
+(Illustrative numbers.) Times are per frame and exclusive: the game functions the plugin's hooks call
+count as the game's. **busy** is CPU time the thread actually ran (from its cycle count; reads ~5%
+low), the rest of the wall time it waited or slept. Read it like this:
+- **MGPU Scaling work + waiting** is what the plugin costs the game thread. The waiting inside FFX's
+  Present is time the game cannot spend on the next frame ([plans/DISPLAY-THREAD.md](plans/DISPLAY-THREAD.md) removes it).
+- **the rest, busy** close to the frame time below the frame cap: the game thread itself is the limit
+  (CPU-bound). **the rest, waiting** at the cap is mostly the frame limiter (HighFPSPhysicsFix sleeps
+  outside the plugin's code); below the cap it is the game waiting on something else.
+- Calls of the plugin's code from other threads are counted at the end (`calls off the game thread`)
+  and not timed. At start, `[FG] D3D11 device flags from the game: ...` shows the flags the game
+  creates its device with (passed through unchanged).
 
 With `iHalfResDepthMV = 1` one more line appears:
 

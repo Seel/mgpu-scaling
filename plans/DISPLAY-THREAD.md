@@ -1,7 +1,9 @@
 # Plan: run the display GPU's side of each frame on its own thread
 
-Status: planned 2026-11-07, not started. Do both parts of [UI-TILES.md](UI-TILES.md) first and
-measure again: if the tiles bring the game to the 71 cap with CS on, this may not be needed.
+Status: planned 2026-11-07, not started. **Moved ahead of UI tiles on 2026-11-09**: the limit is the
+game thread, and this is the step that gives it time back; it is Phase 2 of [CPU-BOUND.md](CPU-BOUND.md),
+after the game-thread accounting (Phase 1). (Originally: do both parts of [UI-TILES.md](UI-TILES.md)
+first and measure again.)
 New setting, off by default: `bDisplayThread` in `[FrameGeneration]` (restart).
 
 ## Why
@@ -19,13 +21,42 @@ dry:
 3090 from a frame's first command to its end: 12.0-12.8 ms (71 fps needs 14.1)
 ```
 
+Measured with the game-thread accounting (2026-11-09, [CPU-BOUND.md](CPU-BOUND.md) phase 1 results):
+FFX's Present takes 3.24 ms of a 15.1 ms game-thread frame with frame generation on (0.26 ms off),
+and the thread is busy for 3.16 ms of it: FFX spins on the fence by default
+(`allowWaitForSingleObjectOnFence = false`). That is the gap between 66 fps and the 71 cap.
+
 `bExtraFrameInFlight` removed the back-buffer wait at the end of FFX's Present; the wait at its
 start stays, whatever the buffer count. A thread of our own that calls FFX's Present lets the game
 thread hand the frame over and return at once; the game then waits only if it gets more than the
 slots allow ahead of the display GPU.
 
+## What changed since this was written (reviewed 2026-11-09)
+
+- **FFX's Present spins, it does not sleep** (game-thread accounting, CPU-BOUND.md phase 1: busy 3.16
+  of 3.24 ms). FFX's frame-pacing tuning defaults to `allowWaitForSingleObjectOnFence = false`. On the
+  display thread that spin keeps one core busy ~3 ms per frame: acceptable on 14 cores; setting the
+  flag through `FFX_API_CONFIGURE_FG_SWAPCHAIN_KEY_FRAMEPACINGTUNING` is the option if it competes.
+- **Game-thread accounting exists now** (`GameThreadTime.h/.cpp`, one thread only). `FrameBoundary`
+  and the `kPresent` scope stay on the game thread; the `kFfxPresent` scope and the display list's
+  recording move with the work, where they would be counted as "calls off the game thread". Needed:
+  a `waiting for the display thread` share on the game thread (the back-pressure wait below), and a
+  second instance (or a display-thread variant) that logs the display thread's own frame: time per
+  packet, FFX Present and its busy part, queue depth.
+- **Direct GPU copy has two routes.** The D3D12 route (Windows 11, default) adds nothing on the B
+  side beyond the normal unpack. The Vulkan route (Windows 10) still queues `QueueDirectCopy` (a
+  Vulkan submission plus fence Signal/Wait) on B's copy queue inside `SubmitUnpackLanes`: it belongs
+  to the B side and goes under the same lock.
+- **Present starts with game-thread-only work**: `gtt::FrameBoundary`, the UI-tiles measurement pass
+  and `renderGpuTimer` (all D3D11). They stay on the game thread (step 0 below).
+- **Single-GPU mode spins 8.7 ms per frame** in FFX's Present (run 3). The same split would help it
+  more, but its display side (`RecordLocalConversion`, FFX on the game's GPU) shares the GPU and the
+  D3D12 device with the game's interop: second-GPU mode first, single GPU as a later step.
+
 ## Today's per-frame work in `DX12SwapChain::Present` (game thread)
 
+0. `gtt::FrameBoundary` and the `kPresent` scope; the UI-tiles measurement pass; `renderGpuTimer`
+   (collect, frame end). All D3D11 or game-thread bookkeeping.
 1. D3D11: copy the finished frame into the slot's shared texture; `Signal(d3d11Fence)`.
 2. Bridge A side: `Transfer` (render GPU copy queue).
 3. Bridge B side: `Unpack` (display GPU copy queue) or the serialised path.
@@ -44,7 +75,7 @@ on the display GPU's direct queue, after `WaitForLaneReads` and a CPU `WaitDispl
 
 ### Split
 
-- **Game thread** keeps 1, 2, the hooks, and 6 minus the FFX/stats parts. At the end of Present it
+- **Game thread** keeps 0, 1, 2, the hooks, and 6 minus the FFX/stats parts. At the end of Present it
   fills a `FramePacket` and pushes it to a bounded queue, then does `GateD3D11`, `Reset`, the
   limiters, and returns.
 - **Display thread** (new, created with the FFX swap chain): pops packets in order and does 3, 4, 5
@@ -86,9 +117,18 @@ ms`); this replaces `render thread blocked: FFX Present`. The GPU-side guards st
 
 - **Bridge B side** (`Unpack`, `UnpackGroup`, `WaitForLaneReads`, `RecordUnpack*`,
   `SignalConsumed`, `SignalDisplayListDone`, `WaitDisplayListDone`/`DisplayListDone`,
-  `MarkDisplayList`, the display-side timers and stats): called from both threads (hooks: game;
-  Present: display). One `std::mutex` around the B-side entry points. Never hold it across FFX
-  Present or a CPU wait that the other thread could need to finish.
+  `MarkDisplayList`, the display-side timers and stats, and on the Vulkan route `QueueDirectCopy` /
+  `PeerCopy::SubmitCopy`): called from both threads (hooks: game; Present: display). One `std::mutex`
+  around the B-side entry points. Never hold it across FFX Present or a CPU wait that the other thread
+  could need to finish.
+- **Direct copy's frame lock** (`LockFrame`, a recursive timed mutex held for the whole Present and in
+  `TransferEarlyLanes` today, and taken by `ReleaseDirectCopyForExit` at process exit): the exit path
+  must wait for both threads' bridge work.
+  Either both threads take it around their bridge calls, or the exit path stops the display thread
+  first (it already waits up to 2 s for the GPUs).
+- **Game-thread accounting** (`GameThreadTime`): single-threaded by design (no locks; it times the
+  first thread that calls `FrameBoundary`). The display thread gets its own instance, never the game
+  thread's.
 - **Bridge A side** (`Transfer`, `TransferGroup`, `GateD3D11`, the A-side stats): game thread only.
 - **`SecondaryUpscale`**: `BeginFrame`/`TrySubmit` (game thread, PostDisplay) and
   `FinishSubmit`/`RecordPresent`/`EndFrame`/`LogStats` (display thread) share `list`,
@@ -120,12 +160,17 @@ queue holds one frame, i.e. the game may run one frame ahead of the display thre
 3. Locks for the bridge B side and `SecondaryUpscale` (still inline: they must be uncontended).
 4. The display thread, the bounded queue, back-pressure, shutdown, error path; behind
    `bDisplayThread`.
-5. Stats: game-thread wait, display-thread time per frame, queue depth; keep the existing lines.
+5. Stats: the game-thread line gets a `waiting for the display thread` share (the back-pressure
+   wait, a `gtt` wait category); a display-thread line (time per packet, FFX Present and its busy
+   part, queue depth); keep the existing lines.
 6. Tests below; PresentMon A/B `bDisplayThread` 0/1 (with and without `bExtraFrameInFlight`,
    with the UI tiles if they shipped).
 
 ## Tests and acceptance
 
+- On the game-thread line (same spot as CPU-BOUND.md's runs 1-2, FG on): no FFX Present on the game
+  thread, `waiting for the display thread` near 0 below the cap, frame ~11.9 ms or the 71 cap
+  (was 15.1 ms, 66.2 fps).
 - `render GPU: idle between frames` close to 0 below the cap, base fps up to the cap with CS on.
 - Frame pacing: PresentMon on-screen frame-time sd and p99 not worse than now; generated still 50%.
 - Input latency: feels no worse than `bExtraFrameInFlight = 1` (the queue adds at most one frame).
@@ -145,3 +190,6 @@ queue holds one frame, i.e. the game may run one frame ahead of the display thre
 - FFX may expect Present to be called from the thread that created the swap chain; if anything
   misbehaves, create the FFX swap chain context from the display thread too.
 - More latency than now when the game runs ahead; acceptable only if fps and pacing improve.
+- The display thread spins in FFX's Present (~3 ms per frame, a busy core). If that ever costs the
+  game thread clock speed (turbo bins on the 7940X drop with active cores), try
+  `allowWaitForSingleObjectOnFence = true` on the display thread and compare.

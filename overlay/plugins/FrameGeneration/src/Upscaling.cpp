@@ -10,6 +10,7 @@
 #include "DX12SwapChain.h"
 #include "DirectXMath.h"
 #include "FidelityFX.h"
+#include "GameThreadTime.h"
 #include "SecondaryUpscale.h"
 #include "MGPUScaling.h"
 
@@ -1166,9 +1167,13 @@ struct SetUseDynamicResolutionViewportAsDefaultViewport
 {
 	static void thunk(RE::BSGraphics::RenderTargetManager* This, bool a_true)
 	{
+		const gtt::Scope timing(gtt::Cat::kPostDisplay);
 		auto upscaling = Upscaling::GetSingleton();
 
-		func(This, a_true);
+		{
+			const gtt::Scope game(gtt::Cat::kGame);
+			func(This, a_true);
+		}
 
 		if (!a_true) {
 			// Imagespace just completed — capture HUDLess (pre-UI scene)
@@ -1186,8 +1191,12 @@ bool reticleFix = false;
 struct DrawWorld_Forward
 {
 	static void thunk(void* a1)
-	{		
-		func(a1);
+	{
+		const gtt::Scope timing(gtt::Cat::kWorldHooks);
+		{
+			const gtt::Scope game(gtt::Cat::kGame);
+			func(a1);
+		}
 
 		if (!reticleFix)
 			Upscaling::GetSingleton()->CopyBuffersToSharedResources();
@@ -1201,9 +1210,13 @@ struct DrawWorld_Reticle
 {
 	static void thunk(void* a1)
 	{
+		const gtt::Scope timing(gtt::Cat::kWorldHooks);
 		auto upscaling = Upscaling::GetSingleton();
 		upscaling->PreAlpha();
-		func(a1);
+		{
+			const gtt::Scope game(gtt::Cat::kGame);
+			func(a1);
+		}
 		reticleFix = true;
 		upscaling->PostAlpha();
 	}

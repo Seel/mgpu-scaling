@@ -2,6 +2,8 @@
 
 #include <d3dcompiler.h>
 
+#include "GameThreadTime.h"
+
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -652,6 +654,7 @@ HRESULT CrossAdapterBridge::WaitCpu(ID3D12Fence* a_fence, UINT64 a_value)
 	if (a_fence->GetCompletedValue() >= a_value)
 		return S_OK;
 	++statCpuWaits;
+	const gtt::Scope waitTiming(gtt::Cat::kWait);  // on the game thread: our waiting, not our work
 	HRESULT hr = a_fence->SetEventOnCompletion(a_value, fenceEvent);
 	if (FAILED(hr))
 		return hr;

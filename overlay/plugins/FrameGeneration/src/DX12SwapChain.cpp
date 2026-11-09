@@ -7,6 +7,7 @@
 
 #include "CrossAdapterBridge.h"
 #include "FidelityFX.h"
+#include "GameThreadTime.h"
 #include "SecondaryUpscale.h"
 #include "Streamline.h"
 #include "UICompositor.h"
@@ -352,6 +353,10 @@ HRESULT DX12SwapChain::GetBuffer(void** ppSurface)
 
 HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 {
+	// The game thread's frame ends here (plans/CPU-BOUND.md): time it, then this call as our work.
+	gtt::FrameBoundary();
+	const gtt::Scope presentTiming(gtt::Cat::kPresent);
+
 	// The whole frame's use of the bridge: ReleaseDirectCopyForExit (process exit, any thread) waits for it.
 	const auto bridgeLock = CrossAdapterBridge::GetSingleton()->LockFrame();
 	auto upscalingForUI = Upscaling::GetSingleton();
@@ -718,7 +723,10 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 	// the 3090 gets no new work.
 	LARGE_INTEGER presentStart{};
 	QueryPerformanceCounter(&presentStart);
-	DX::ThrowIfFailed(swapChain->Present(SyncInterval, Flags));
+	{
+		const gtt::Scope ffxTiming(gtt::Cat::kFfxPresent);
+		DX::ThrowIfFailed(swapChain->Present(SyncInterval, Flags));
+	}
 	LARGE_INTEGER presentEnd{};
 	QueryPerformanceCounter(&presentEnd);
 
@@ -767,7 +775,10 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 	// FSR3/DLSS-G wrapped swap chains manage latency internally)
 	auto frameLatencyWaitableObject = swapChain->GetFrameLatencyWaitableObject();
 	if (frameLatencyWaitableObject) {
-		WaitForSingleObjectEx(frameLatencyWaitableObject, INFINITE, TRUE);
+		{
+			const gtt::Scope waitTiming(gtt::Cat::kWait);
+			WaitForSingleObjectEx(frameLatencyWaitableObject, INFINITE, TRUE);
+		}
 		// FSR SDK 2.x swap chains return a fresh duplicate on every call, which the caller must
 		// close (null here unless the swap chain is created with the waitable-object flag).
 		if (upscaling->activeFrameGenType == Upscaling::FrameGenType::kFSR3 &&
@@ -801,13 +812,17 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 	upscaling->Reset();
 
 	// Fix game running too fast
-	if (!upscaling->highFPSPhysicsFixLoaded)
+	if (!upscaling->highFPSPhysicsFixLoaded) {
+		const gtt::Scope limiterTiming(gtt::Cat::kWait);
 		upscaling->GameFrameLimiter();
+	}
 
 	// If VSync is disabled and HighFPSPhysicsFix isn't handling pacing, use our limiter.
 	// Skip when HFPF is loaded — it handles pacing correctly including loading screens.
-	if (SyncInterval == 0 && !upscaling->highFPSPhysicsFixLoaded)
+	if (SyncInterval == 0 && !upscaling->highFPSPhysicsFixLoaded) {
+		const gtt::Scope limiterTiming(gtt::Cat::kWait);
 		upscaling->FrameLimiter(useFrameGenerationThisFrame);
+	}
 
 	// Everything the game records from here on is the next frame.
 	renderGpuTimer.NextFrameStart(d3d11Context.get());

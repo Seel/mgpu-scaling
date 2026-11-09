@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <SimpleIni.h>
 
+#include "GameThreadTime.h"
 #include "MGPUScaling.h"
 
 // The frame-generation part of this plugin (SecondaryUpscale.cpp) runs FSR 4.1 on the second GPU.
@@ -18,6 +19,15 @@ namespace up
 
 extern bool enbLoaded;
 
+// plans/CPU-BOUND.md: each hook's own work is timed as the upscaler's (on the game thread); the time spent
+// in the game function it wraps is the game's.
+template <class F>
+decltype(auto) InGame(F&& a_call)
+{
+	const gtt::Scope game(gtt::Cat::kGame);
+	return a_call();
+}
+
 /** @brief Hook for updating jitter, dynamic resolution, and resources */
 struct BSGraphics_State_UpdateDynamicResolution
 {
@@ -27,7 +37,8 @@ struct BSGraphics_State_UpdateDynamicResolution
 		RE::NiPoint3* a4,
 		RE::NiPoint3* a5)
 	{
-		func(This, a2, a3, a4, a5);
+		const gtt::Scope timing(gtt::Cat::kUpscalerHooks);
+		InGame([&] { func(This, a2, a3, a4, a5); });
 		Upscaling::GetSingleton()->UpdateUpscaling();
 	}
 	static inline REL::Relocation<decltype(thunk)> func;
@@ -38,7 +49,9 @@ struct ImageSpaceEffectTemporalAA_IsActive
 {
 	static bool thunk(struct ImageSpaceEffectTemporalAA* This)
 	{
-		return Upscaling::GetSingleton()->upscaleMethod == Upscaling::UpscaleMethod::kDisabled && func(This);
+		const gtt::Scope timing(gtt::Cat::kUpscalerHooks);
+		return Upscaling::GetSingleton()->upscaleMethod == Upscaling::UpscaleMethod::kDisabled &&
+		       InGame([&] { return func(This); });
 	}
 	static inline REL::Relocation<decltype(thunk)> func;
 };
@@ -51,7 +64,8 @@ struct ImageSpaceEffectVatsTarget_UpdateParams_SetPixelConstant
 {
 	static void thunk(struct ImageSpaceShaderParam* This, int row, float x, float y, float z, float w)
 	{
-		func(This, row, x * originalDynamicHeightRatio, y * originalDynamicWidthRatio, z, w);
+		const gtt::Scope timing(gtt::Cat::kUpscalerHooks);
+		InGame([&] { func(This, row, x * originalDynamicHeightRatio, y * originalDynamicWidthRatio, z, w); });
 	}
 	static inline REL::Relocation<decltype(thunk)> func;
 };
@@ -61,6 +75,7 @@ struct DrawWorld_Imagespace_RenderEffectRange
 {
 	static void thunk(RE::BSGraphics::RenderTargetManager* This, uint a2, uint a3, uint a4, uint a5)
 	{
+		const gtt::Scope timing(gtt::Cat::kUpscalerHooks);
 		auto upscaling = Upscaling::GetSingleton();
 
 		static auto renderTargetManager = Util::RenderTargetManager_GetSingleton();
@@ -83,20 +98,20 @@ struct DrawWorld_Imagespace_RenderEffectRange
 		if (requiresOverride) {
 
 			// HDR shaders
-			func(This, 0, 3, 1, 1);
+			InGame([&] { func(This, 0, 3, 1, 1); });
 			upscaling->OverrideRenderTargets({1, 4, 29, 16});
 			upscaling->OverrideDepth(true);
 			Util::SetDynamicResolution(renderTargetManager, 1.0f, 1.0f, false);
 
 			// LDR shaders
-			func(This, 4, 13, 1, 1);
+			InGame([&] { func(This, 4, 13, 1, 1); });
 			upscaling->ResetDepth();
 			upscaling->ResetRenderTargets({4});
 
 			Util::SetDynamicResolution(renderTargetManager, originalDynamicWidthRatio, originalDynamicHeightRatio,
 				originalDynamicWidthRatio != 1.0f || originalDynamicHeightRatio != 1.0f);
 		} else {
-			func(This, a2, a3, a4, a5);
+			InGame([&] { func(This, a2, a3, a4, a5); });
 		}
 
 		gameViewport->offsetX = originalOffsetX;
@@ -110,7 +125,8 @@ struct DrawWorld_Imagespace_SetUseDynamicResolutionViewportAsDefaultViewport
 {
 	static void thunk(RE::BSGraphics::RenderTargetManager* This, bool a_true)
 	{
-		func(This, a_true);
+		const gtt::Scope timing(gtt::Cat::kUpscalerHooks);
+		InGame([&] { func(This, a_true); });
 
 		auto upscaling = Upscaling::GetSingleton();
 		upscaling->Upscale();
@@ -130,9 +146,10 @@ struct DrawWorld_Render_PreUI_DeferredPrePass
 {
 	static void thunk(struct DrawWorld* This)
 	{
+		const gtt::Scope timing(gtt::Cat::kUpscalerHooks);
 		auto upscaling = Upscaling::GetSingleton();
 		upscaling->OverrideSamplerStates();
-		func(This);
+		InGame([&] { func(This); });
 		upscaling->ResetSamplerStates();
 	}
 	static inline REL::Relocation<decltype(thunk)> func;
@@ -143,10 +160,11 @@ struct DrawWorld_Render_PreUI_Forward
 {
 	static void thunk(struct DrawWorld* This)
 	{
+		const gtt::Scope timing(gtt::Cat::kUpscalerHooks);
 		auto upscaling = Upscaling::GetSingleton();
 
 		upscaling->OverrideSamplerStates();
-		func(This);
+		InGame([&] { func(This); });
 		upscaling->ResetSamplerStates();
 
 		auto fidelityFX = FidelityFX::GetSingleton();
@@ -162,6 +180,7 @@ struct DrawWorld_Render_PreUI_NVHBAO
 {
 	static void thunk(struct DrawWorld* This)
 	{
+		const gtt::Scope timing(gtt::Cat::kUpscalerHooks);
 		auto upscaling = Upscaling::GetSingleton();
 
 		static auto renderTargetManager = Util::RenderTargetManager_GetSingleton();
@@ -176,7 +195,7 @@ struct DrawWorld_Render_PreUI_NVHBAO
 			Util::SetDynamicResolution(renderTargetManager, 1.0f, 1.0f, false);
 		}
 
-		func(This);
+		InGame([&] { func(This); });
 
 		if (requiresOverride) {
 			upscaling->ResetDepth();
@@ -193,6 +212,7 @@ struct DrawWorld_DeferredComposite_RenderPassImmediately
 {
 	static void thunk(RE::BSRenderPass* This, uint a2, bool a3)
 	{
+		const gtt::Scope timing(gtt::Cat::kUpscalerHooks);
 		auto upscaling = Upscaling::GetSingleton();
 
 		static auto renderTargetManager = Util::RenderTargetManager_GetSingleton();
@@ -207,7 +227,7 @@ struct DrawWorld_DeferredComposite_RenderPassImmediately
 			Util::SetDynamicResolution(renderTargetManager, 1.0f, 1.0f, false);
 		}
 
-		func(This, a2, a3);
+		InGame([&] { func(This, a2, a3); });
 
 		if (requiresOverride) {
 			upscaling->ResetRenderTargets({4});
@@ -224,6 +244,7 @@ struct BSImagespaceShaderLensFlare_RenderLensFlare
 {
 	static void thunk(RE::NiCamera* a_camera)
 	{
+		const gtt::Scope timing(gtt::Cat::kUpscalerHooks);
 		auto upscaling = Upscaling::GetSingleton();
 
 		static auto renderTargetManager = Util::RenderTargetManager_GetSingleton();
@@ -232,7 +253,7 @@ struct BSImagespaceShaderLensFlare_RenderLensFlare
 		if (requiresOverride)
 			upscaling->OverrideDepth(true);
 
-		func(a_camera);
+		InGame([&] { func(a_camera); });
 
 		if (requiresOverride)
 			upscaling->ResetDepth();
@@ -245,7 +266,8 @@ struct BSImagespaceShaderSSLRRaytracing_SetupTechnique_BeginTechnique
 {
 	static void thunk(RE::BSShader* This, uint a2, uint a3, uint a4, uint a5)
 	{
-		func(This, a2, a3, a4, a5);
+		const gtt::Scope timing(gtt::Cat::kUpscalerHooks);
+		InGame([&] { func(This, a2, a3, a4, a5); });
 		Upscaling::GetSingleton()->PatchSSRShader();
 	}
 	static inline REL::Relocation<decltype(thunk)> func;
@@ -256,7 +278,8 @@ struct ForwardAlphaImpl_FinishAccumulating_Standard_PostResolveDepth
 {
 	static void thunk(RE::BSShaderAccumulator* This)
 	{
-		func(This);
+		const gtt::Scope timing(gtt::Cat::kUpscalerHooks);
+		InGame([&] { func(This); });
 		auto upscaling = Upscaling::GetSingleton();
 		auto fidelityFX = FidelityFX::GetSingleton();
 
@@ -271,7 +294,8 @@ struct LoadingMenu_Render_UpdateTemporalData
 {
 	static void thunk(RE::BSGraphics::State* This)
 	{
-		func(This);
+		const gtt::Scope timing(gtt::Cat::kUpscalerHooks);
+		InGame([&] { func(This); });
 
 		static auto renderTargetManager = Util::RenderTargetManager_GetSingleton();
 		Util::SetDynamicResolution(renderTargetManager, 1.0f, 1.0f, false);
@@ -284,7 +308,8 @@ struct DrawWorld_Imagespace
 {
 	static void thunk(struct DrawWorld* This)
 	{
-		func(This);
+		const gtt::Scope timing(gtt::Cat::kUpscalerHooks);
+		InGame([&] { func(This); });
 
 		static auto renderTargetManager = Util::RenderTargetManager_GetSingleton();
 

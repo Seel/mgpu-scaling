@@ -6,6 +6,23 @@ Handoff for a fresh session. Read this first; it assumes no memory of the previo
 > lived in `fo4-fg-gpu1/`. It is now `Seel/mgpu-scaling`, with the same files at the root. Absolute
 > paths below (`D:\fgb`, `D:\fgh`, old `fo4-fg-gpu1\...` references) are kept as written.
 
+## 2026-11-09: CPU-bound plan, phase 1 (game-thread accounting) built
+
+The user asked whether the mod runs on Fallout 4's single busy thread: yes (log thread id = the
+game's main thread per `f4se_loader.log`; all per-frame work, including FFX's Present). Plan in
+`plans/CPU-BOUND.md`; display thread moved ahead of UI tiles. Phase 0 findings on the PC: power plan
+Balanced (custom plans installed but not active), no Turbo Boost Max 3.0 device, HT off (14/14).
+Phase 1: `GameThreadTime.h/.cpp` (exclusive scope stack on the game thread, `QueryThreadCycleTime`
+for busy vs waiting), scopes in `DX12SwapChain::Present` (+ FFX Present, latency wait, our limiter),
+`CrossAdapterBridge::WaitCpu`, frame generation's PostDisplay and world hooks, the upscaler's 14 hooks
+(`InGame` wraps their calls into the game); D3D11 creation flags logged. Built `/W4 /WX`, 0 warnings;
+checked outside the game with a known workload (shares within 0.2 ms, busy ~5% low). PresentMon
+cannot measure this thread here (the game presents to our proxy; FFX's thread presents for real).
+Runs 1-3 done the same night (tables in `plans/CPU-BOUND.md`): with the second GPU, frame generation
+costs the game thread 3.2 ms/frame spinning in FFX's Present (FFX spins on fences by default), the
+gap between 66 fps and the 71 cap; single-GPU FG spins 8.7 ms (52 fps); the game's own CPU time is
+8.8-9.7 ms in every run; MGPU Scaling's own work 1.0 ms (second GPU) / 0.5 ms (single). Next: phase 2.
+
 ## Windows 11 (2026-11-09): bDirectGPUCopy without Vulkan (D3D12 GPU upload heaps)
 
 Planned since 2026-11-07 (see "bDirectGPUCopy built" below: "D3D12 GPU upload heaps need Win11 24H2,
@@ -91,7 +108,10 @@ the mod moves rendering to the 3090 correctly there; the slow run was most likel
    be `direct GPU copy: ... closed the render GPU's views of the display GPU's VRAM, then freed the
    blocks`. Seen 4 times so far, always "terminating itself" (FO4 ends via TerminateProcess). No hang
    since the fix.
-4. **Test the merged AutoHDR work in game.** `claude/admiring-blackwell-f97e03` (single-GPU AutoHDR
+4. **Partly done (2026-11-09):** single GPU + AutoHDR HDR10 ran in game (run 3 of the CPU-bound phase 1,
+   FSR 3.1 + FG on the 3090): conversion lines present, picture correct. Not yet tried: scRGB
+   (`UseHDR10=0`). Second-GPU mode + AutoHDR has run all along.
+   **Test the merged AutoHDR work in game.** `claude/admiring-blackwell-f97e03` (single-GPU AutoHDR
    + build-script fixes) was merged into `test/mv-freeze-hud-bars` and main on 2026-11-08 at the
    user's request, before an in-game test. Test single-GPU + AutoHDR (`bFrameGenOnSecondaryGPU=0`)
    and second-GPU mode with a build from main.

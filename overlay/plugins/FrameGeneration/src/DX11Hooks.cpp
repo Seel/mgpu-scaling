@@ -183,6 +183,26 @@ HRESULT WINAPI hk_D3D11CreateDeviceAndSwapChain(
 			}
 		}
 
+		// plans/CPU-BOUND.md: the flags are passed on unchanged. PREVENT_INTERNAL_THREADING_OPTIMIZATIONS
+		// would stop the driver from moving its D3D11 work off the game thread.
+		{
+			std::string names;
+			const auto flag = [&](UINT a_bit, const char* a_name) {
+				if (Flags & a_bit)
+					names += names.empty() ? a_name : std::string(" | ") + a_name;
+			};
+			flag(D3D11_CREATE_DEVICE_SINGLETHREADED, "SINGLETHREADED");
+			flag(D3D11_CREATE_DEVICE_DEBUG, "DEBUG");
+			flag(D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS, "PREVENT_INTERNAL_THREADING_OPTIMIZATIONS");
+			flag(D3D11_CREATE_DEVICE_BGRA_SUPPORT, "BGRA_SUPPORT");
+			flag(D3D11_CREATE_DEVICE_DEBUGGABLE, "DEBUGGABLE");
+			flag(D3D11_CREATE_DEVICE_DISABLE_GPU_TIMEOUT, "DISABLE_GPU_TIMEOUT");
+			flag(D3D11_CREATE_DEVICE_VIDEO_SUPPORT, "VIDEO_SUPPORT");
+			REX::INFO("[FG] D3D11 device flags from the game: {:#x} ({}){}", Flags, names.empty() ? "none" : names,
+				(Flags & D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS) ?
+					": the driver may not thread its work" : "");
+		}
+
 		REX::INFO("[Frame Generation] Frame Generation enabled, using D3D12 proxy");
 
 		auto fidelityFX = FidelityFX::GetSingleton();
