@@ -1,5 +1,10 @@
 #include "SystemCheck.h"
 
+#include "CrossAdapterBridge.h"
+#include "GameThreadTime.h"
+#include "MGPUScaling.h"
+#include "Upscaling.h"
+
 #include <dxgi1_6.h>
 #include <tlhelp32.h>
 #include <winrt/base.h>
@@ -7,9 +12,12 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <format>
 #include <intrin.h>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -63,6 +71,42 @@ namespace syscheck
 			std::string name;
 		};
 
+		struct ReportRequest
+		{
+			bool pending = false;
+			std::uint64_t frames = 0;
+			std::uint64_t fgHits = 0;
+			std::uint64_t fgSamples = 0;
+			std::uint64_t moves = 0;
+			DWORD topCpu = 0;
+			std::uint32_t topCount = 0;
+			double speed = 0.0;
+			double wallSeconds = 0.0;
+		};
+
+		struct FileStamp
+		{
+			bool exists = false;
+			FILETIME lastWrite{};
+			DWORD sizeLow = 0;
+			DWORD sizeHigh = 0;
+
+			bool operator==(const FileStamp& a_other) const noexcept
+			{
+				return exists == a_other.exists && sizeLow == a_other.sizeLow && sizeHigh == a_other.sizeHigh &&
+				       lastWrite.dwLowDateTime == a_other.lastWrite.dwLowDateTime &&
+				       lastWrite.dwHighDateTime == a_other.lastWrite.dwHighDateTime;
+			}
+		};
+
+		FileStamp StatFile(const char* a_path) noexcept
+		{
+			WIN32_FILE_ATTRIBUTE_DATA data{};
+			if (!GetFileAttributesExA(a_path, GetFileExInfoStandard, &data))
+				return {};
+			return { true, data.ftLastWriteTime, data.nFileSizeLow, data.nFileSizeHigh };
+		}
+
 		struct State
 		{
 			bool started = false;
@@ -74,24 +118,31 @@ namespace syscheck
 			NtQuerySystemInformationFn querySystem = nullptr;
 			NtQueryTimerResolutionFn queryTimer = nullptr;
 			NtQueryInformationThreadFn queryThread = nullptr;
-			std::unordered_map<DWORD, std::uint64_t> threadCpu;  // CPU time (100 ns) per thread at the last line
+			std::unordered_map<DWORD, std::uint64_t> threadCpu;  // CPU time (100 ns) per thread (background thread only)
 
 			std::int64_t frequency = 0;
 			std::int64_t windowStart = 0;
-			std::vector<CoreTimes> cores;
-			std::uint64_t processCpu = 0;  // kernel + user, 100 ns
+			std::vector<CoreTimes> cores;    // background thread only
+			std::uint64_t processCpu = 0;    // kernel + user, 100 ns (background thread only)
 
 			std::uint64_t frames = 0;
-			std::uint64_t foreground = 0;
+			std::uint64_t fgHits = 0;
+			std::uint64_t fgSamples = 0;
 			std::uint64_t moves = 0;
 			DWORD lastCpu = ~0u;
 			std::array<std::uint32_t, 64> perCpu{};
+
+			std::mutex reportMutex;
+			std::condition_variable reportCv;
+			ReportRequest report;
 		};
 
 		State& S() noexcept
 		{
-			static State state;
-			return state;
+			// Never destroyed: BackgroundWorker is detached and State holds DXGI adapters + sync primitives
+			// that must not run destructors at DLL_PROCESS_DETACH on the ExitProcess path.
+			static State* state = new State();
+			return *state;
 		}
 
 		std::atomic<std::int64_t> sleepLast{ 0 };  // QPC ticks of the latest Sleep(1)
@@ -144,12 +195,12 @@ namespace syscheck
 
 		// A dependent chain of 64-bit multiply + rotate (~4 cycles per step on this CPU generation; unlike a
 		// multiply-add chain the compiler cannot fold two steps into one) on the calling thread's core: the best
-		// of three short runs, as an equivalent clock. Only the change between good and slow sessions matters.
+		// of two short runs (~0.025 ms total), as an equivalent clock. Only the change between good and slow sessions matters.
 		double SpeedTestGHz(std::int64_t a_frequency) noexcept
 		{
-			constexpr int kSteps = 50000;
+			constexpr int kSteps = 15000;
 			double best = 0.0;
-			for (int run = 0; run < 3; ++run) {
+			for (int run = 0; run < 2; ++run) {
 				std::uint64_t x = speedSink + 0x9E3779B97F4A7C15ull;
 				const std::int64_t start = Qpc();
 				for (int step = 0; step < kSteps; ++step)
@@ -162,21 +213,6 @@ namespace syscheck
 				}
 			}
 			return best;
-		}
-
-		void SleepProbe() noexcept
-		{
-			SetThreadDescription(GetCurrentThread(), L"MGPU Scaling Sleep(1) probe");
-			for (;;) {
-				Sleep(2000);
-				const std::int64_t start = Qpc();
-				Sleep(1);
-				const std::int64_t ticks = Qpc() - start;
-				sleepLast.store(ticks);
-				std::int64_t longest = sleepMax.load();
-				while (ticks > longest && !sleepMax.compare_exchange_weak(longest, ticks)) {
-				}
-			}
 		}
 
 		std::string Vram(const Gpu& a_gpu)
@@ -290,22 +326,11 @@ namespace syscheck
 				busiest.empty() ? "none over 3%" : busiest);
 		}
 
-		void Log(State& a_s, std::int64_t a_now)
+		void Log(State& a_s, const ReportRequest& a_req)
 		{
-			const double frames = static_cast<double>((std::max)(a_s.frames, std::uint64_t{ 1 }));
-			const double wallSeconds = static_cast<double>(a_now - a_s.windowStart) / static_cast<double>(a_s.frequency);
-
-			// The core the game thread used most. (Windows' reported clock is the fixed base clock here, so it is
-			// not logged; the speed test measures instead.)
-			std::uint32_t topCount = 0;
-			DWORD topCpu = 0;
-			for (DWORD cpu = 0; cpu < a_s.perCpu.size(); ++cpu) {
-				if (a_s.perCpu[cpu] > topCount) {
-					topCount = a_s.perCpu[cpu];
-					topCpu = cpu;
-				}
-			}
-			const double speed = SpeedTestGHz(a_s.frequency);
+			const double frames = static_cast<double>((std::max)(a_req.frames, std::uint64_t{ 1 }));
+			const double fgSamples = static_cast<double>((std::max)(a_req.fgSamples, std::uint64_t{ 1 }));
+			const double wallSeconds = a_req.wallSeconds;
 
 			// Every core's load, the process's share, the whole machine's.
 			std::string perCore;
@@ -338,24 +363,87 @@ namespace syscheck
 					timer = std::format(", system timer {:.2f} ms", static_cast<double>(current) / 1e4);
 			}
 
-			std::string vram = Vram(a_s.render);
-			if (a_s.display.adapter && a_s.display.adapter != a_s.render.adapter) {
-				const std::string other = Vram(a_s.display);
-				vram += (vram.empty() || other.empty() ? "" : ", ") + other;
+			std::string vram;
+			if (!CrossAdapterBridge::GetSingleton()->Exiting()) {
+				vram = Vram(a_s.render);
+				if (a_s.display.adapter && a_s.display.adapter != a_s.render.adapter) {
+					const std::string other = Vram(a_s.display);
+					vram += (vram.empty() || other.empty() ? "" : ", ") + other;
+				}
 			}
 
 			REX::INFO("[FG-GPU1] system: game thread on CPU {} ({:.0f}% of frames, moved {} times), speed test {:.2f} GHz | "
 					  "per-core busy %: {} | this process {:.1f} cores, all processes {:.1f} | Sleep(1) {:.1f} ms (max {:.1f}){} | "
 					  "game window in front {:.0f}% of frames | VRAM {}",
-				topCpu, 100.0 * static_cast<double>(topCount) / frames, a_s.moves, speed,
+				a_req.topCpu, 100.0 * static_cast<double>(a_req.topCount) / frames, a_req.moves, a_req.speed,
 				perCore.empty() ? "n/a" : perCore, processCores, allCores, sleepLastMs, sleepMaxMs, timer,
-				100.0 * static_cast<double>(a_s.foreground) / frames, vram.empty() ? "n/a" : vram);
+				100.0 * static_cast<double>(a_req.fgHits) / fgSamples, vram.empty() ? "n/a" : vram);
 
 			if (const std::string threads = Threads(a_s, wallSeconds); !threads.empty())
 				REX::INFO("[FG-GPU1] threads: {}", threads);
 
 			a_s.cores = cores;
 			a_s.processCpu = processCpu;
+		}
+
+		// Background monitor: runs the heavy 10 s diagnostics (CreateToolhelp32Snapshot, DXGI VRAM queries,
+		// per-core CPU deltas, log formatting), the 2 s Sleep(1) probe, and the 1 s settings-file watch,
+		// keeping all of those syscalls and multi-ms stalls off Fallout 4's game thread.
+		void BackgroundWorker() noexcept
+		{
+			gtt::IgnoreThisThread();
+			SetThreadDescription(GetCurrentThread(), L"MGPU Scaling background monitor");
+			auto& s = S();
+			s.cores = ReadCores(s);
+			s.processCpu = ProcessCpu();
+			Threads(s, 0.0);  // baseline per-thread CPU times
+
+			FileStamp userStamp = StatFile(mgpu::kUserSettings);
+			FileStamp defaultStamp = StatFile(mgpu::kDefaultSettings);
+			auto nextSleepProbe = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+			auto nextIniCheck = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+
+			for (;;) {
+				if (CrossAdapterBridge::GetSingleton()->Exiting())
+					return;
+
+				ReportRequest req{};
+				{
+					std::unique_lock lock(s.reportMutex);
+					s.reportCv.wait_for(lock, std::chrono::seconds(1), [&] { return s.report.pending; });
+					if (s.report.pending) {
+						req = s.report;
+						s.report.pending = false;
+					}
+				}
+				if (CrossAdapterBridge::GetSingleton()->Exiting())
+					return;
+
+				if (req.pending)
+					Log(s, req);
+
+				const auto now = std::chrono::steady_clock::now();
+				if (now >= nextIniCheck) {
+					nextIniCheck = now + std::chrono::seconds(1);
+					const FileStamp curUser = StatFile(mgpu::kUserSettings);
+					const FileStamp curDefault = StatFile(mgpu::kDefaultSettings);
+					if (!(curUser == userStamp) || !(curDefault == defaultStamp)) {
+						userStamp = curUser;
+						defaultStamp = curDefault;
+						Upscaling::GetSingleton()->RequestSettingsReload();
+					}
+				}
+				if (now >= nextSleepProbe) {
+					nextSleepProbe = now + std::chrono::seconds(2);
+					const std::int64_t start = Qpc();
+					Sleep(1);
+					const std::int64_t ticks = Qpc() - start;
+					sleepLast.store(ticks, std::memory_order_relaxed);
+					std::int64_t longest = sleepMax.load(std::memory_order_relaxed);
+					while (ticks > longest && !sleepMax.compare_exchange_weak(longest, ticks)) {
+					}
+				}
+			}
 		}
 	}
 
@@ -433,9 +521,6 @@ namespace syscheck
 				s.queryTimer = reinterpret_cast<NtQueryTimerResolutionFn>(GetProcAddress(ntdll, "NtQueryTimerResolution"));
 				s.queryThread = reinterpret_cast<NtQueryInformationThreadFn>(GetProcAddress(ntdll, "NtQueryInformationThread"));
 			}
-			s.cores = ReadCores(s);
-			s.processCpu = ProcessCpu();
-			Threads(s, 0.0);  // per-thread CPU times to compare the first line with
 
 			// The game thread itself too: explicitly full speed.
 			THREAD_POWER_THROTTLING_STATE throttling{};
@@ -445,7 +530,7 @@ namespace syscheck
 			SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &throttling, sizeof(throttling));
 
 			try {
-				std::thread(SleepProbe).detach();
+				std::thread(BackgroundWorker).detach();
 			} catch (...) {
 			}
 			REX::INFO("[FG-GPU1] system check: one \"system:\" line every 10 s (game thread {}, priority {})", s.thread,
@@ -464,14 +549,42 @@ namespace syscheck
 		}
 		if (cpu < s.perCpu.size())
 			++s.perCpu[cpu];
-		if (s.window && GetForegroundWindow() == s.window)
-			++s.foreground;
+		// Sample GetForegroundWindow every 16 frames instead of every frame (only reported as a 10 s %).
+		if ((s.frames & 15) == 1) {
+			++s.fgSamples;
+			if (s.window && GetForegroundWindow() == s.window)
+				++s.fgHits;
+		}
 
 		if (now - s.windowStart >= 10 * s.frequency) {
-			Log(s, now);
+			std::uint32_t topCount = 0;
+			DWORD topCpu = 0;
+			for (DWORD c = 0; c < s.perCpu.size(); ++c) {
+				if (s.perCpu[c] > topCount) {
+					topCount = s.perCpu[c];
+					topCpu = c;
+				}
+			}
+			ReportRequest req{};
+			req.pending = true;
+			req.frames = s.frames;
+			req.fgHits = s.fgHits;
+			req.fgSamples = s.fgSamples;
+			req.moves = s.moves;
+			req.topCpu = topCpu;
+			req.topCount = topCount;
+			req.speed = SpeedTestGHz(s.frequency);
+			req.wallSeconds = static_cast<double>(now - s.windowStart) / static_cast<double>(s.frequency);
+			{
+				const std::lock_guard lock(s.reportMutex);
+				s.report = req;
+			}
+			s.reportCv.notify_one();
+
 			s.windowStart = now;
 			s.frames = 0;
-			s.foreground = 0;
+			s.fgHits = 0;
+			s.fgSamples = 0;
 			s.moves = 0;
 			s.perCpu = {};
 		}

@@ -5,6 +5,8 @@
 
 #include "SimpleIni.h"
 
+#include <atomic>
+
 class Upscaling
 {
 public:
@@ -12,8 +14,10 @@ public:
 
 	static Upscaling* GetSingleton()
 	{
-		static Upscaling singleton;
-		return &singleton;
+		// Never destroyed: at DLL_PROCESS_DETACH of an ending process the GPU drivers are already gone, and a
+		// destructor would release D3D12 objects into them (CrossAdapterBridge::OnProcessExit).
+		static Upscaling* singleton = new Upscaling();
+		return singleton;
 	}
 
 	struct Settings
@@ -42,6 +46,7 @@ public:
 		bool directGpuCopy = false;      ///< Second-GPU mode: the render GPU writes into the display GPU's VRAM (PeerCopy.h); restart
 		int directGpuCopyRoute = 0;      ///< bDirectGPUCopy's display-GPU side: 0 = D3D12 GPU upload heaps when offered (Win11 24H2+), else Vulkan; 1 = Vulkan; restart
 		bool displayThread = true;       ///< Hidden test switch (ini only, not in MCM): 0 = FFX's Present on the game thread, for A/B runs; restart
+		bool measureUITiles = false;     ///< Hidden measurement switch (ini only): 1 = run the D3D11 UI-tiles measurement pass every frame
 	};
 
 	Settings settings;
@@ -71,15 +76,31 @@ public:
 	ExternalFrame externalFrame;
 	// The lanes carry the render-resolution scene, depth and motion vectors (fixed for the session).
 	bool secondaryUpscaleLanes = false;
+	// Their size: the largest render size of the session (SecondaryUpscale::RenderWidth).
 	UINT laneWidth = 0;
 	UINT laneHeight = 0;
+	// Full size of RenderTarget::kMain (for corner-only PreAlpha copies when secondaryUpscaleLanes is active).
+	UINT mainWidth = 0;
+	UINT mainHeight = 0;
+	// The corner of the lanes this frame fills: the size the upscaler renders it at (the quality mode can
+	// change in game), or the last such size for a native frame. Fixed at the frame's first hook
+	// (LatchLaneExtent), so every copy, the blit and both GPUs agree; released at Present (Reset).
+	UINT extentWidth = 0;
+	UINT extentHeight = 0;
+	UINT lastExtentWidth = 0;
+	UINT lastExtentHeight = 0;
+	bool extentLatched = false;
+	void LatchLaneExtent();
 	// PostDisplay copied this frame's scene for the second GPU (per frameIndex, cleared at Present).
 	bool frameUpscaled[kMaxFrameSlots] = {};
 	// Render GPU: the full-size frame buffer is filled from the scene before the UI is drawn.
 	Texture2D* sceneBlitTarget = nullptr;
 	ID3D11ComputeShader* sceneBlitCS = nullptr;
+	winrt::com_ptr<ID3D11Buffer> sceneBlitConstants;  // SecondaryUpscale::BlitConstants (b0), for the extent below
+	UINT sceneBlitConstantsWidth = 0;
+	UINT sceneBlitConstantsHeight = 0;
 	bool CreateSceneBlit();
-	void FillFrameBufferFromScene(ID3D11DeviceContext* a_context, ID3D11Resource* a_frameBuffer);
+	void FillFrameBufferFromScene(ID3D11DeviceContext* a_context, ID3D11Resource* a_frameBuffer, UINT a_width, UINT a_height);
 
 	bool highFPSPhysicsFixLoaded = false;
 
@@ -98,9 +119,28 @@ public:
 	winrt::com_ptr<ID3D12Resource> motionVectorBufferShared12[kMaxFrameSlots];
 	winrt::com_ptr<ID3D12Resource> UIColorAlphaShared12[kMaxFrameSlots];
 
-	// Test: the all-zero texture ZeroHudMotionVectors copies from, and its one-time log flag.
+	// Test: the all-zero texture ZeroHudMotionVectors copies from, cached lane desc/rects, and one-time log flag.
 	winrt::com_ptr<ID3D11Texture2D> mvFreezeZeroTexture;
 	bool mvFreezeLogged = false;
+	bool mvFreezeDescCached = false;
+	DXGI_FORMAT mvFreezeFormat = DXGI_FORMAT_UNKNOWN;
+	UINT mvFreezeTexWidth = 0;
+	UINT mvFreezeTexHeight = 0;
+	UINT mvFreezeCachedImageW = 0;
+	UINT mvFreezeCachedImageH = 0;
+	UINT mvFreezeCachedScreenW = 0;
+	UINT mvFreezeCachedScreenH = 0;
+	struct CachedHudFreezeCopy
+	{
+		UINT dstX = 0;
+		UINT dstY = 0;
+		D3D11_BOX srcBox{};
+		bool valid = false;
+	};
+	CachedHudFreezeCopy mvFreezeCopies[2]{};
+
+	std::atomic<bool> settingsReloadRequested{ false };
+	void RequestSettingsReload() noexcept { settingsReloadRequested.store(true, std::memory_order_relaxed); }
 
 	ID3D11ComputeShader* copyDepthToSharedBufferCS = nullptr;
 	ID3D11ComputeShader* generateSharedBuffersCS = nullptr;
@@ -136,7 +176,7 @@ public:
 
 	static double GetRefreshRate(HWND a_window);
 
-	void PostDisplay();
+	void PostDisplay(float a_preWidthRatio = 1.0f, float a_preHeightRatio = 1.0f);
 
 	void Reset();
 

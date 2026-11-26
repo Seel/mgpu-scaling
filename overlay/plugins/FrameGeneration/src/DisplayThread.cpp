@@ -31,6 +31,18 @@ namespace
 			return "frame";
 		}
 	}
+
+	const char* TransferKindName(TransferThread::Kind a_kind) noexcept
+	{
+		switch (a_kind) {
+		case TransferThread::Kind::kGroup:
+			return "early transfer";
+		case TransferThread::Kind::kUpscale:
+			return "FSR 4.1 forward";
+		default:
+			return "frame transfer";
+		}
+	}
 }
 
 bool DisplayThread::Start(UINT a_maxFramesInFlight)
@@ -45,6 +57,7 @@ bool DisplayThread::Start(UINT a_maxFramesInFlight)
 		}
 		maxInFlight = (std::max)(1u, a_maxFramesInFlight);
 		stopping = false;
+		discard = false;
 		alive = true;
 		queue.clear();
 		framesPushed = 0;
@@ -95,7 +108,7 @@ void DisplayThread::Push(const Work& a_work)
 	workReady.notify_one();
 }
 
-bool DisplayThread::PushFrame(const FramePacket& a_packet)
+bool DisplayThread::AcquireFrameSlot()
 {
 	const std::int64_t start = Qpc();
 	std::unique_lock lock(mutex);
@@ -114,11 +127,6 @@ bool DisplayThread::PushFrame(const FramePacket& a_packet)
 	if (!alive || stopping)
 		return false;
 
-	Work work;
-	work.kind = Kind::kFrame;
-	work.slot = a_packet.slot;
-	work.packet = a_packet;
-	queue.push_back(std::move(work));
 	++framesPushed;
 	++statGameFrames;
 	if (waited) {
@@ -127,12 +135,43 @@ bool DisplayThread::PushFrame(const FramePacket& a_packet)
 		statGameWaitMax = (std::max)(statGameWaitMax, ticks);
 		++statGameWaits;
 	}
-	lock.unlock();
-	workReady.notify_one();
 	return true;
 }
 
-bool DisplayThread::Stop(DWORD a_timeoutMs) noexcept
+void DisplayThread::CancelAcquiredFrame() noexcept
+{
+	{
+		const std::lock_guard lock(mutex);
+		if (framesPushed > framesFinished)
+			--framesPushed;
+	}
+	workDone.notify_all();
+}
+
+void DisplayThread::EnqueueAcquiredFrame(const FramePacket& a_packet)
+{
+	{
+		const std::lock_guard lock(mutex);
+		if (!alive || stopping)
+			return;
+		Work work;
+		work.kind = Kind::kFrame;
+		work.slot = a_packet.slot;
+		work.packet = a_packet;
+		queue.push_back(std::move(work));
+	}
+	workReady.notify_one();
+}
+
+bool DisplayThread::PushFrame(const FramePacket& a_packet)
+{
+	if (!AcquireFrameSlot())
+		return false;
+	EnqueueAcquiredFrame(a_packet);
+	return true;
+}
+
+bool DisplayThread::Stop(DWORD a_timeoutMs, bool a_discard) noexcept
 {
 	if (OnThisThread())
 		return false;
@@ -141,7 +180,14 @@ bool DisplayThread::Stop(DWORD a_timeoutMs) noexcept
 	if (!alive)
 		return true;
 	stopping = true;
+	if (a_discard) {
+		if (!queue.empty())
+			REX::INFO("[FG-GPU1] display thread: {} item(s) not started yet dropped; the process is ending", queue.size());
+		queue.clear();
+		discard = true;
+	}
 	workReady.notify_one();
+	workDone.notify_all();
 	if (workDone.wait_for(lock, std::chrono::milliseconds(a_timeoutMs), [this] { return !alive; }))
 		return true;
 	REX::WARN("[FG-GPU1] display thread: still busy after {} ms (in FFX's Present, or waiting for the display GPU)",
@@ -184,8 +230,10 @@ void DisplayThread::Run() noexcept
 		{
 			std::unique_lock lock(mutex);
 			workReady.wait(lock, [this] { return stopping || !queue.empty(); });
+			if (discard)
+				queue.clear();  // process exit: nothing more for either GPU
 			if (queue.empty())
-				break;  // stopping, and everything handed over is done
+				break;  // stopping, and everything handed over is done (or dropped)
 			work = std::move(queue.front());
 			queue.pop_front();
 			if (work.kind == Kind::kFrame)
@@ -294,4 +342,135 @@ void DisplayThread::LogStats(std::int64_t a_now)
 	statErrors = 0;
 	windowQpc = a_now;
 	windowTsc = __rdtsc();
+}
+
+// ---------------------------------------------------------------------------------------
+// TransferThread
+
+bool TransferThread::Start()
+{
+	if (running)
+		return true;
+	{
+		const std::lock_guard lock(mutex);
+		if (alive) {
+			REX::WARN("[FG-GPU1] transfer thread: the previous one has not ended yet; transfers stay on the game thread");
+			return false;
+		}
+		stopping = false;
+		discard = false;
+		alive = true;
+		queue.clear();
+	}
+
+	try {
+		std::thread(&TransferThread::Run, this).detach();
+	} catch (const std::exception& e) {
+		{
+			const std::lock_guard lock(mutex);
+			alive = false;
+		}
+		REX::ERROR("[FG-GPU1] transfer thread: could not be started ({}); transfers stay on the game thread", e.what());
+		return false;
+	}
+	running = true;
+	return true;
+}
+
+bool TransferThread::OnThisThread() const noexcept
+{
+	const DWORD id = threadId.load(std::memory_order_relaxed);
+	return id != 0 && id == GetCurrentThreadId();
+}
+
+bool TransferThread::Push(const Work& a_work)
+{
+	{
+		const std::lock_guard lock(mutex);
+		if (!alive || stopping)
+			return false;
+		queue.push_back(a_work);
+	}
+	workReady.notify_one();
+	return true;
+}
+
+bool TransferThread::Stop(DWORD a_timeoutMs, bool a_discard) noexcept
+{
+	if (OnThisThread())
+		return false;
+	std::unique_lock lock(mutex);
+	running = false;
+	if (!alive)
+		return true;
+	stopping = true;
+	if (a_discard) {
+		if (!queue.empty())
+			REX::INFO("[FG-GPU1] transfer thread: {} item(s) not started yet dropped; the process is ending", queue.size());
+		queue.clear();
+		discard = true;
+	}
+	workReady.notify_one();
+	if (workDone.wait_for(lock, std::chrono::milliseconds(a_timeoutMs), [this] { return !alive; }))
+		return true;
+	REX::WARN("[FG-GPU1] transfer thread: still busy after {} ms", a_timeoutMs);
+	return false;
+}
+
+bool TransferThread::Alive() noexcept
+{
+	const std::lock_guard lock(mutex);
+	return alive;
+}
+
+void TransferThread::Run() noexcept
+{
+	threadId.store(GetCurrentThreadId());
+	gtt::IgnoreThisThread();
+	SetThreadDescription(GetCurrentThread(), L"MGPU Scaling transfer thread");
+	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+	REX::INFO("[FG-GPU1] transfer thread {} started: render-GPU cross-adapter copies run here", GetCurrentThreadId());
+
+	for (;;) {
+		Work work;
+		{
+			std::unique_lock lock(mutex);
+			workReady.wait(lock, [this] { return stopping || !queue.empty(); });
+			if (discard)
+				queue.clear();
+			if (queue.empty())
+				break;
+			work = std::move(queue.front());
+			queue.pop_front();
+		}
+		RunItem(work);
+	}
+
+	REX::INFO("[FG-GPU1] transfer thread {} ended", GetCurrentThreadId());
+	threadId.store(0);
+	{
+		const std::lock_guard lock(mutex);
+		alive = false;
+	}
+	workDone.notify_all();
+}
+
+void TransferThread::RunItem(Work& a_work) noexcept
+{
+	auto* sc = DX12SwapChain::GetSingleton();
+	try {
+		sc->RunTransferWork(a_work);
+		return;
+	} catch (const std::exception& e) {
+		REX::CRITICAL("[FG-GPU1] transfer thread: {} failed: {}; handing back to the game thread",
+			TransferKindName(a_work.kind), e.what());
+	} catch (...) {
+		REX::CRITICAL("[FG-GPU1] transfer thread: {} failed (unknown exception); handing back to the game thread",
+			TransferKindName(a_work.kind));
+	}
+	if (a_work.kind == Kind::kFrame) {
+		a_work.packet.transferred = false;
+		sc->displayThread.EnqueueAcquiredFrame(a_work.packet);
+	}
+	sc->displayThread.RequestFallback();
 }

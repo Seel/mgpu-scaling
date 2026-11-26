@@ -6,6 +6,7 @@
 #include "Streamline.h"
 
 #include <array>
+#include <initializer_list>
 #include <memory>
 #include <vector>
 #include <winrt/base.h>
@@ -126,6 +127,7 @@ public:
 		uint upscaleMethodPreference = (uint)UpscaleMethod::kDLSS; ///< Preferred upscaling method (3 = FSR 4.1 on the second GPU)
 		uint qualityMode = 1;									   ///< Quality mode: 0=Native AA, 1=Quality, 2=Balanced, 3=Performance, 4=Ultra Performance
 		float sharpness = 0.5f;									   ///< Post-upscale sharpening: 0.0=off, 1.0=max
+		float mipLODBiasOffset = 0.0f;							   ///< Offset added to automatic mipmap LOD bias (log2(scale) - 1.0 + offset)
 		bool nativeInMenus = true;								   ///< Render natively in menus with their own 3D (hidden test switch)
 	};
 
@@ -147,6 +149,7 @@ public:
 	 * Falls back to FSR if DLSS is not available but preferred
 	 */
 	UpscaleMethod GetUpscaleMethod(bool a_checkMenu);
+	bool CheckNativeMenuOpen();
 
 	/**
 	 * @brief Get quality mode, clamped for ENB compatibility
@@ -219,15 +222,15 @@ public:
 	 * Temporarily replaces game render targets with lower resolution proxies
 	 * during main rendering pass
 	 */
-	void OverrideRenderTargets(const std::vector<int>& a_indicesToCopy = {});
+	void OverrideRenderTargets(std::initializer_list<int> a_indicesToCopy = {});
 
 	/**
 	 * @brief Restore original render targets
-	 * @param a_indicesToCopy Optional array of render target indices that require expensive copy. Empty = copy all.
+	 * @param a_indicesToCopy Optional list of render target indices that require expensive copy. Empty = copy all.
 	 *
 	 * Restores full resolution render targets after scaled rendering is complete
 	 */
-	void ResetRenderTargets(const std::vector<int>& a_indicesToCopy = {});
+	void ResetRenderTargets(std::initializer_list<int> a_indicesToCopy = {});
 
 	/**
 	 * @brief Update a single render target
@@ -251,8 +254,14 @@ public:
 	 */
 	void ResetRenderTarget(int index, bool a_doCopy = true);
 
+	struct ProxySize
+	{
+		UINT width = 0;
+		UINT height = 0;
+	};
 	RE::BSGraphics::RenderTarget originalRenderTargets[101];      ///< Original full-resolution render targets
 	RE::BSGraphics::RenderTarget proxyRenderTargets[101];         ///< Scaled proxy render targets
+	ProxySize proxyRenderTargetSizes[101]{};                      ///< Cached proxy dimensions (avoids per-frame GetDesc)
 	RE::BSGraphics::RenderTargetProperties originalRenderTargetData[101];  ///< Original RT properties
 
 	// ========================================

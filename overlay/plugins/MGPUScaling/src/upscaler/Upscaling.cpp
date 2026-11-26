@@ -1,6 +1,7 @@
 #include "Upscaling.h"
 
 #include <algorithm>
+#include <cstring>
 #include <SimpleIni.h>
 
 #include "GameThreadTime.h"
@@ -10,6 +11,7 @@
 extern "C" bool FGGPU1_SecondaryUpscalerReady(uint32_t a_renderWidth, uint32_t a_renderHeight);
 extern "C" void FGGPU1_SetSecondaryUpscale(bool a_active, uint32_t a_renderWidth, uint32_t a_renderHeight, float a_jitterX,
 	float a_jitterY, float a_sharpness);
+extern "C" void FGGPU1_RequestSettingsReload() noexcept;
 
 // MGPU Scaling: FO4Upscaling's Upscaling plugin, merged into this DLL. Its own namespace keeps
 // its classes (Upscaling, FidelityFX, Streamline, Buffer.h, DX11Hooks) apart from the
@@ -418,12 +420,16 @@ void Upscaling::LoadSettings()
 		static_cast<uint>(UpscaleMethod::kSecondaryGPU));
 	settings.qualityMode = static_cast<uint>(ini.GetLongValue(section, "iQualityMode", 1));
 	settings.sharpness = std::clamp(static_cast<float>(ini.GetDoubleValue(section, "fSharpness", 0.5)), 0.0f, 1.0f);
+	{
+		const float rawOffset = static_cast<float>(ini.GetDoubleValue(section, "fMipLODBiasOffset", 0.0));
+		settings.mipLODBiasOffset = std::isfinite(rawOffset) ? std::clamp(rawOffset, -4.0f, 4.0f) : 0.0f;
+	}
 	// Hidden test switch: only in a hand-edited MGPUScaling.ini. 0 keeps upscaling (and with it, in second-GPU
 	// mode, frame generation) on in the Pip-Boy, examine, loading, terminal, container and barter menus.
 	settings.nativeInMenus = ini.GetBoolValue(section, "bNativeInMenus", true);
 
-	REX::INFO("[SETTINGS] Loaded: upscaleMethod={}, qualityMode={}, sharpness={:.2f}, nativeInMenus={}",
-		settings.upscaleMethodPreference, settings.qualityMode, settings.sharpness, settings.nativeInMenus);
+	REX::INFO("[SETTINGS] Loaded: upscaleMethod={}, qualityMode={}, sharpness={:.2f}, mipLODBiasOffset={:+.2f}, nativeInMenus={}",
+		settings.upscaleMethodPreference, settings.qualityMode, settings.sharpness, settings.mipLODBiasOffset, settings.nativeInMenus);
 }
 
 void Upscaling::OnDataLoaded()
@@ -441,6 +447,7 @@ RE::BSEventNotifyControl Upscaling::ProcessEvent(const RE::MenuOpenCloseEvent& a
 	if (a_event.menuName == "PauseMenu") {
 		if (!a_event.opening) {
 			GetSingleton()->LoadSettings();
+			::FGGPU1_RequestSettingsReload();
 		}
 	}
 
@@ -473,6 +480,7 @@ void Upscaling::UpdateRenderTarget(int index, float a_currentWidthRatio, float a
 	if (proxyRenderTarget.texture)
 		proxyRenderTarget.texture->Release();
 	proxyRenderTarget.texture = nullptr;
+	proxyRenderTargetSizes[index] = {};
 
 	// Do not need to replace render targets at native resolution
 	if (a_currentWidthRatio == 1.0f && a_currentHeightRatio == 1.0f)
@@ -497,6 +505,7 @@ void Upscaling::UpdateRenderTarget(int index, float a_currentWidthRatio, float a
 	// Scale texture dimensions (e.g., 1920x1080 @ 0.67 = 1280x720)
 	textureDesc.Width = static_cast<uint>(static_cast<float>(textureDesc.Width) * a_currentWidthRatio);
 	textureDesc.Height = static_cast<uint>(static_cast<float>(textureDesc.Height) * a_currentHeightRatio);
+	proxyRenderTargetSizes[index] = { textureDesc.Width, textureDesc.Height };
 
 	auto device = reinterpret_cast<ID3D11Device*>(rendererData->device);
 
@@ -549,18 +558,8 @@ void Upscaling::OverrideRenderTarget(int index, bool a_doCopy)
 
 	// Optionally perform expensive copy operation
 	if (a_doCopy) {
-		// Get dimensions of both textures
-		D3D11_TEXTURE2D_DESC srcDesc, dstDesc;
-		reinterpret_cast<ID3D11Texture2D*>(originalRenderTargets[index].texture)->GetDesc(&srcDesc);
-		reinterpret_cast<ID3D11Texture2D*>(proxyRenderTargets[index].texture)->GetDesc(&dstDesc);
-
-		D3D11_BOX srcBox;
-		srcBox.left = 0;
-		srcBox.top = 0;
-		srcBox.front = 0;
-		srcBox.right = dstDesc.Width;
-		srcBox.bottom = dstDesc.Height;
-		srcBox.back = 1;
+		const auto& size = proxyRenderTargetSizes[index];
+		const D3D11_BOX srcBox{ 0, 0, 0, size.width, size.height, 1 };
 
 		auto context = reinterpret_cast<ID3D11DeviceContext*>(rendererData->context);
 		context->CopySubresourceRegion(reinterpret_cast<ID3D11Texture2D*>(proxyRenderTargets[index].texture), 0, 0, 0, 0, reinterpret_cast<ID3D11Texture2D*>(originalRenderTargets[index].texture), 0, &srcBox);
@@ -576,17 +575,8 @@ void Upscaling::ResetRenderTarget(int index, bool a_doCopy)
 
 	// Optionally perform expensive copy operation before swapping back
 	if (a_doCopy) {
-		D3D11_TEXTURE2D_DESC srcDesc, dstDesc;
-		reinterpret_cast<ID3D11Texture2D*>(proxyRenderTargets[index].texture)->GetDesc(&srcDesc);
-		reinterpret_cast<ID3D11Texture2D*>(originalRenderTargets[index].texture)->GetDesc(&dstDesc);
-
-		D3D11_BOX srcBox;
-		srcBox.left = 0;
-		srcBox.top = 0;
-		srcBox.front = 0;
-		srcBox.right = srcDesc.Width;
-		srcBox.bottom = srcDesc.Height;
-		srcBox.back = 1;
+		const auto& size = proxyRenderTargetSizes[index];
+		const D3D11_BOX srcBox{ 0, 0, 0, size.width, size.height, 1 };
 
 		auto context = reinterpret_cast<ID3D11DeviceContext*>(rendererData->context);
 		context->CopySubresourceRegion(reinterpret_cast<ID3D11Texture2D*>(originalRenderTargets[index].texture), 0, 0, 0, 0, reinterpret_cast<ID3D11Texture2D*>(proxyRenderTargets[index].texture), 0, &srcBox);
@@ -670,7 +660,7 @@ void Upscaling::UpdateRenderTargets(float a_currentWidthRatio, float a_currentHe
 	depthOverrideTexture->CreateUAV(uavDesc);
 }
 
-void Upscaling::OverrideRenderTargets(const std::vector<int>& a_indicesToCopy)
+void Upscaling::OverrideRenderTargets(std::initializer_list<int> a_indicesToCopy)
 {
 	static bool loggedOnce = false;
 	if (!loggedOnce) {
@@ -679,21 +669,29 @@ void Upscaling::OverrideRenderTargets(const std::vector<int>& a_indicesToCopy)
 		loggedOnce = true;
 	}
 
+	const bool copyAll = a_indicesToCopy.size() == 0;
+	bool copyMask[101]{};
+	for (int idx : a_indicesToCopy) {
+		if (idx >= 0 && idx < 101)
+			copyMask[idx] = true;
+	}
+
 	// Replace all patched render targets with their scaled proxy versions
 	for (int i = 0; i < ARRAYSIZE(renderTargetsPatch); i++) {
 		int targetIndex = renderTargetsPatch[i];
-		bool shouldCopy = a_indicesToCopy.empty() || std::find(a_indicesToCopy.begin(), a_indicesToCopy.end(), targetIndex) != a_indicesToCopy.end();
-		OverrideRenderTarget(targetIndex, shouldCopy);
+		OverrideRenderTarget(targetIndex, copyAll || copyMask[targetIndex]);
 	}
 
 	static auto renderTargetManager = Util::RenderTargetManager_GetSingleton();
 
 	// Update render target metadata to match the scaled resolution
 	// This ensures code that queries render target dimensions get the correct values
+	const float widthRatio = Util::GetGameDynamicWidthRatio(renderTargetManager);
+	const float heightRatio = Util::GetGameDynamicHeightRatio(renderTargetManager);
+	std::memcpy(originalRenderTargetData, renderTargetManager->renderTargetData, sizeof(originalRenderTargetData[0]) * 100);
 	for (int i = 0; i < 100; i++) {
-		originalRenderTargetData[i] = renderTargetManager->renderTargetData[i];
-		renderTargetManager->renderTargetData[i].width = static_cast<uint>(static_cast<float>(renderTargetManager->renderTargetData[i].width) * Util::GetGameDynamicWidthRatio(renderTargetManager));
-		renderTargetManager->renderTargetData[i].height = static_cast<uint>(static_cast<float>(renderTargetManager->renderTargetData[i].height) * Util::GetGameDynamicHeightRatio(renderTargetManager));
+		renderTargetManager->renderTargetData[i].width = static_cast<uint>(static_cast<float>(renderTargetManager->renderTargetData[i].width) * widthRatio);
+		renderTargetManager->renderTargetData[i].height = static_cast<uint>(static_cast<float>(renderTargetManager->renderTargetData[i].height) * heightRatio);
 	}
 
 	// Check and override pixel shader SRVs that reference original render targets
@@ -704,9 +702,15 @@ void Upscaling::OverrideRenderTargets(const std::vector<int>& a_indicesToCopy)
 	ID3D11ShaderResourceView* boundSRVs[16] = {};
 	context->PSGetShaderResources(0, 16, boundSRVs);
 
+	ID3D11ShaderResourceView* newSRVs[16];
+	int firstChanged = 16;
+	int lastChanged = -1;
+
 	// Scan through bound SRVs and replace any that match original render targets
 	for (int srvSlot = 0; srvSlot < 16; srvSlot++) {
-		if (!boundSRVs[srvSlot])
+		auto* bound = boundSRVs[srvSlot];
+		newSRVs[srvSlot] = bound;
+		if (!bound)
 			continue;
 
 		// Check if this SRV matches any original render target
@@ -716,23 +720,29 @@ void Upscaling::OverrideRenderTargets(const std::vector<int>& a_indicesToCopy)
 			auto& proxyRT = proxyRenderTargets[targetIndex];
 
 			// If the bound SRV matches an original render target SRV and we have a proxy
-			if (boundSRVs[srvSlot] == reinterpret_cast<ID3D11ShaderResourceView*>(originalRT.srView) && proxyRT.srView) {
-				// Replace with the proxy SRV
-				auto proxySRV = reinterpret_cast<ID3D11ShaderResourceView*>(proxyRT.srView);
-				context->PSSetShaderResources(srvSlot, 1, &proxySRV);
+			if (bound == reinterpret_cast<ID3D11ShaderResourceView*>(originalRT.srView) && proxyRT.srView) {
+				newSRVs[srvSlot] = reinterpret_cast<ID3D11ShaderResourceView*>(proxyRT.srView);
+				if (srvSlot < firstChanged)
+					firstChanged = srvSlot;
+				lastChanged = srvSlot;
 				break;
 			}
 		}
+	}
 
-		// Release the reference from PSGetShaderResources
-		boundSRVs[srvSlot]->Release();
+	if (firstChanged <= lastChanged)
+		context->PSSetShaderResources(static_cast<UINT>(firstChanged), static_cast<UINT>(lastChanged - firstChanged + 1), &newSRVs[firstChanged]);
+
+	for (int srvSlot = 0; srvSlot < 16; srvSlot++) {
+		if (boundSRVs[srvSlot])
+			boundSRVs[srvSlot]->Release();
 	}
 
 	// Temporarily disable dynamic resolution
 	DrawWorld_Imagespace_SetUseDynamicResolutionViewportAsDefaultViewport::func(renderTargetManager, false);
 }
 
-void Upscaling::ResetRenderTargets(const std::vector<int>& a_indicesToCopy)
+void Upscaling::ResetRenderTargets(std::initializer_list<int> a_indicesToCopy)
 {
 	static bool loggedOnce = false;
 	if (!loggedOnce) {
@@ -741,21 +751,23 @@ void Upscaling::ResetRenderTargets(const std::vector<int>& a_indicesToCopy)
 		loggedOnce = true;
 	}
 
+	const bool copyAll = a_indicesToCopy.size() == 0;
+	bool copyMask[101]{};
+	for (int idx : a_indicesToCopy) {
+		if (idx >= 0 && idx < 101)
+			copyMask[idx] = true;
+	}
+
 	// Restore all original full-resolution render targets
 	for (int i = 0; i < ARRAYSIZE(renderTargetsPatch); i++) {
 		int targetIndex = renderTargetsPatch[i];
-		// If indices array is empty, copy all. Otherwise, only copy if in the array
-		bool shouldCopy = a_indicesToCopy.empty() ||
-			std::find(a_indicesToCopy.begin(), a_indicesToCopy.end(), targetIndex) != a_indicesToCopy.end();
-		ResetRenderTarget(targetIndex, shouldCopy);
+		ResetRenderTarget(targetIndex, copyAll || copyMask[targetIndex]);
 	}
 
 	static auto renderTargetManager = Util::RenderTargetManager_GetSingleton();
 
 	// Restore original render target metadata (full-resolution dimensions)
-	for (int i = 0; i < 100; i++) {
-		renderTargetManager->renderTargetData[i] = originalRenderTargetData[i];
-	}
+	std::memcpy(renderTargetManager->renderTargetData, originalRenderTargetData, sizeof(originalRenderTargetData[0]) * 100);
 
 	// Check and restore pixel shader SRVs that reference proxy render targets
 	static auto rendererData = RE::BSGraphics::GetRendererData();
@@ -765,9 +777,15 @@ void Upscaling::ResetRenderTargets(const std::vector<int>& a_indicesToCopy)
 	ID3D11ShaderResourceView* boundSRVs[16] = {};
 	context->PSGetShaderResources(0, 16, boundSRVs);
 
+	ID3D11ShaderResourceView* newSRVs[16];
+	int firstChanged = 16;
+	int lastChanged = -1;
+
 	// Scan through bound SRVs and replace any that match proxy render targets
 	for (int srvSlot = 0; srvSlot < 16; srvSlot++) {
-		if (!boundSRVs[srvSlot])
+		auto* bound = boundSRVs[srvSlot];
+		newSRVs[srvSlot] = bound;
+		if (!bound)
 			continue;
 
 		// Check if this SRV matches any proxy render target
@@ -777,16 +795,22 @@ void Upscaling::ResetRenderTargets(const std::vector<int>& a_indicesToCopy)
 			auto& proxyRT = proxyRenderTargets[targetIndex];
 
 			// If the bound SRV matches a proxy render target SRV and we have an original
-			if (boundSRVs[srvSlot] == reinterpret_cast<ID3D11ShaderResourceView*>(proxyRT.srView) && originalRT.srView) {
-				// Replace with the original SRV
-				auto originalSRV = reinterpret_cast<ID3D11ShaderResourceView*>(originalRT.srView);
-				context->PSSetShaderResources(srvSlot, 1, &originalSRV);
+			if (bound == reinterpret_cast<ID3D11ShaderResourceView*>(proxyRT.srView) && originalRT.srView) {
+				newSRVs[srvSlot] = reinterpret_cast<ID3D11ShaderResourceView*>(originalRT.srView);
+				if (srvSlot < firstChanged)
+					firstChanged = srvSlot;
+				lastChanged = srvSlot;
 				break;
 			}
 		}
+	}
 
-		// Release the reference from PSGetShaderResources
-		boundSRVs[srvSlot]->Release();
+	if (firstChanged <= lastChanged)
+		context->PSSetShaderResources(static_cast<UINT>(firstChanged), static_cast<UINT>(lastChanged - firstChanged + 1), &newSRVs[firstChanged]);
+
+	for (int srvSlot = 0; srvSlot < 16; srvSlot++) {
+		if (boundSRVs[srvSlot])
+			boundSRVs[srvSlot]->Release();
 	}
 
 	// Enable dynamic resolution again
@@ -942,11 +966,7 @@ void Upscaling::CopyDepth()
 		}
 
 		{
-			// Bind scaled depth as input (SRV)
-			ID3D11ShaderResourceView* views[] = { depthSRV };
-			context->CSSetShaderResources(0, ARRAYSIZE(views), views);
-
-			// Bind full-resolution depth outputs (UAV)
+			// depthSRV is already bound to slot 0 above; only swap the UAV and shader.
 			ID3D11UnorderedAccessView* uavs[] = { depthUAV };
 			context->CSSetUnorderedAccessViews(0, ARRAYSIZE(uavs), uavs, nullptr);
 
@@ -971,41 +991,75 @@ void Upscaling::CopyDepth()
 	}
 }
 
+bool Upscaling::CheckNativeMenuOpen()
+{
+	static auto ui = RE::UI::GetSingleton();
+	if (!ui) {
+		ui = RE::UI::GetSingleton();
+		if (!ui)
+			return false;
+	}
+
+	// Menus with UI_MENU_FLAGS::kFreezeFrameBackground (BookMenu / notes, LockpickingMenu, etc.)
+	// freeze RT 15 on their first frame and skip DrawWorld::Render_PreUI on every subsequent frame.
+	// Without Render_PreUI, temporal upscaling cannot run and dynamic resolution would otherwise leave
+	// the frozen background and pre-postAA 3D notes/locks stuck in the top-left corner, so freeze-frame
+	// menus must always render at native resolution regardless of bNativeInMenus.
+	const bool freezeFrame = ui->freezeFrameMenuBG > 0;
+	static bool lastFreezeFrame = false;
+	static int freezeLines = 0;
+	if (freezeFrame != lastFreezeFrame && freezeLines < 500) {
+		REX::INFO("[UPSCALE] freeze-frame menu background {}: {}",
+			freezeFrame ? "active" : "ended",
+			freezeFrame ? "rendering natively" : "upscaling restored");
+		lastFreezeFrame = freezeFrame;
+		if (++freezeLines == 500)
+			REX::INFO("[UPSCALE] freeze-frame changes: 500 logged, no more this session");
+	}
+	if (freezeFrame)
+		return true;
+
+	// Cache BSFixedStrings once so GetMenuOpen does not hash & lock the global string pool 6x per frame.
+	static const std::pair<RE::BSFixedString, const char*> kNativeMenus[] = {
+		{ "ExamineMenu", "ExamineMenu" },
+		{ "PipboyMenu", "PipboyMenu" },
+		{ "LoadingMenu", "LoadingMenu" },
+		{ "TerminalMenu", "TerminalMenu" },
+		{ "ContainerMenu", "ContainerMenu" },
+		{ "BarterMenu", "BarterMenu" },
+	};
+	const char* openMenu = nullptr;
+	for (const auto& [name, label] : kNativeMenus) {
+		if (ui->GetMenuOpen(name)) {
+			openMenu = label;
+			break;
+		}
+	}
+
+	static const char* lastOpenMenu = nullptr;
+	static int menuLines = 0;
+	if (openMenu != lastOpenMenu && menuLines < 500) {
+		if (openMenu)
+			REX::INFO("[UPSCALE] {} open: {}", openMenu,
+				settings.nativeInMenus ? "rendering natively" : "upscaling kept on (bNativeInMenus = 0)");
+		else
+			REX::INFO("[UPSCALE] {} closed", lastOpenMenu);
+		lastOpenMenu = openMenu;
+		if (++menuLines == 500)
+			REX::INFO("[UPSCALE] menu changes: 500 logged, no more this session");
+	}
+
+	return openMenu && settings.nativeInMenus;
+}
+
 Upscaling::UpscaleMethod Upscaling::GetUpscaleMethod(bool a_checkMenu)
 {
 	auto streamline = Streamline::GetSingleton();
 
-	static auto ui = RE::UI::GetSingleton();
-
 	// Disable the upscaling method when certain menus are open (they draw their own 3D during the UI pass).
 	// bNativeInMenus = 0 (hidden test switch) keeps upscaling on through them.
-	if (a_checkMenu) {
-		static constexpr const char* kNativeMenus[] = { "ExamineMenu", "PipboyMenu", "LoadingMenu", "TerminalMenu",
-			"ContainerMenu", "BarterMenu" };
-		const char* openMenu = nullptr;
-		for (const char* menu : kNativeMenus) {
-			if (ui->GetMenuOpen(menu)) {
-				openMenu = menu;
-				break;
-			}
-		}
-
-		static const char* lastOpenMenu = nullptr;
-		static int menuLines = 0;
-		if (openMenu != lastOpenMenu && menuLines < 500) {
-			if (openMenu)
-				REX::INFO("[UPSCALE] {} open: {}", openMenu,
-					settings.nativeInMenus ? "rendering natively" : "upscaling kept on (bNativeInMenus = 0)");
-			else
-				REX::INFO("[UPSCALE] {} closed", lastOpenMenu);
-			lastOpenMenu = openMenu;
-			if (++menuLines == 500)
-				REX::INFO("[UPSCALE] menu changes: 500 logged, no more this session");
-		}
-
-		if (openMenu && settings.nativeInMenus)
-			return UpscaleMethod::kDisabled;
-	}
+	if (a_checkMenu && CheckNativeMenuOpen())
+		return UpscaleMethod::kDisabled;
 
 	UpscaleMethod currentUpscaleMethod = (UpscaleMethod)settings.upscaleMethodPreference;
 
@@ -1140,7 +1194,7 @@ void Upscaling::UpdateAndBindUpscalingCB(ID3D11DeviceContext* a_context, float2 
 	cameraData.z = cameraData.x - cameraData.y;
 	cameraData.w = cameraData.x * cameraData.y;
 
-	UpscalingCB upscalingData;
+	UpscalingCB upscalingData{};
 	upscalingData.ScreenSize[0] = static_cast<uint>(a_screenSize.x);
 	upscalingData.ScreenSize[1] = static_cast<uint>(a_screenSize.y);
 	upscalingData.RenderSize[0] = static_cast<uint>(a_renderSize.x);
@@ -1148,7 +1202,13 @@ void Upscaling::UpdateAndBindUpscalingCB(ID3D11DeviceContext* a_context, float2 
 	upscalingData.CameraData = cameraData;
 
 	auto upscalingCB = GetUpscalingCB();
-	upscalingCB->Update(upscalingData);
+	static UpscalingCB lastData{};
+	static bool hasLastData = false;
+	if (!hasLastData || std::memcmp(&upscalingData, &lastData, sizeof(upscalingData)) != 0) {
+		upscalingCB->Update(upscalingData);
+		lastData = upscalingData;
+		hasLastData = true;
+	}
 
 	auto upscalingBuffer = upscalingCB->CB();
 	a_context->CSSetConstantBuffers(0, 1, &upscalingBuffer);
@@ -1178,7 +1238,7 @@ void Upscaling::UpdateUpscaling()
 	static auto renderTargetManager = Util::RenderTargetManager_GetSingleton();
 
 	upscaleMethodNoMenu = GetUpscaleMethod(false);
-	upscaleMethod = GetUpscaleMethod(true);
+	upscaleMethod = CheckNativeMenuOpen() ? UpscaleMethod::kDisabled : upscaleMethodNoMenu;
 
 	// Calculate render resolution scale from quality mode
 	// Example: Quality mode returns upscale ratio of ~1.5x, so resolutionScale = 1/1.5 = 0.67
@@ -1200,7 +1260,7 @@ void Upscaling::UpdateUpscaling()
 
 	if (upscaleMethodNoMenu == UpscaleMethod::kDLSS || upscaleMethodNoMenu == UpscaleMethod::kFSR ||
 		upscaleMethodNoMenu == UpscaleMethod::kSecondaryGPU)
-		currentMipBias -= 1.0f;
+		currentMipBias += -1.0f + settings.mipLODBiasOffset;
 
 	UpdateSamplerStates(currentMipBias);
 	UpdateRenderTargets(resolutionScale, resolutionScale);

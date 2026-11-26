@@ -100,8 +100,10 @@ public:
 
 	static CrossAdapterBridge* GetSingleton()
 	{
-		static CrossAdapterBridge singleton;
-		return &singleton;
+		// Never destroyed: at DLL_PROCESS_DETACH of an ending process the GPU drivers are already gone, and a
+		// destructor would release D3D12 objects into them (CrossAdapterBridge::OnProcessExit).
+		static CrossAdapterBridge* singleton = new CrossAdapterBridge();
+		return singleton;
 	}
 
 	// Picks the adapter that frame generation should run and present on.
@@ -155,24 +157,41 @@ public:
 	[[nodiscard]] UINT64 SlotFrame(UINT a_slot) const noexcept { return a_slot < kSlots ? slotTransfer[a_slot] : 0; }
 
 	// B's side and FFX's Present run on the display thread (only changes log wording).
-	void SetDisplayThread(bool a_on) noexcept { displayThread = a_on; }
+	void SetDisplayThread(bool a_on) noexcept { displayThread.store(a_on, std::memory_order_relaxed); }
 
-	// Called first by ReleaseDirectCopyForExit (process exit): stops the display thread, so nothing uses
-	// the VRAM blocks while they are released. Null by default.
-	using ExitCallback = void (*)() noexcept;
+	// Called first by OnProcessExit (process exit): stops the worker threads, so nothing uses the VRAM
+	// blocks while they are released. Returns true when every worker ended in time. Null by default.
+	using ExitCallback = bool (*)() noexcept;
 	void SetExitCallback(ExitCallback a_callback) noexcept { exitCallback = a_callback; }
-	// Hooks the process exit (RtlExitUserProcess, TerminateProcess) so ReleaseDirectCopyForExit, and with it
-	// the exit callback, runs before Windows ends the other threads. Installed for bDirectGPUCopy anyway;
-	// the display thread asks for it too. False (logged) when this Windows build cannot be hooked safely.
+	// Hooks the process exit (RtlExitUserProcess, TerminateProcess) so OnProcessExit, and with it the exit
+	// callback, runs before Windows ends the other threads. Installed for bDirectGPUCopy anyway; the display
+	// thread asks for it too. False (logged) when this Windows build cannot be hooked safely.
 	bool HookProcessExit();
+
+	// The process is ending (OnProcessExit has started, on any thread): nothing may reach either GPU any
+	// more. The game thread's Present returns at once; the bridge refuses all work.
+	[[nodiscard]] bool Exiting() const noexcept { return exiting.load(std::memory_order_acquire); }
+	// A GPU was lost this session (device removed: a driver reset after a hang, or a GPU fault). From then
+	// on nothing crosses between the GPUs and the direct copy's VRAM blocks are never touched again.
+	[[nodiscard]] bool GpuLost() const noexcept { return gpuLost.load(std::memory_order_acquire); }
 
 	// Registers one per-frame input. a_sources[slot] (SlotCount() of them) are single-subresource
 	// textures on device A. With a_createMirror, same-sized textures are created on
 	// device B and returned by Mirror(); without it, the caller names a destination
-	// (the back buffer) per frame. Returns the lane index, or -1 (logged; the bridge
-	// is deactivated).
+	// (the back buffer) per frame. a_variableExtent: only the top-left SetFrameExtent corner of the
+	// lane is copied each frame (the render-resolution lanes, sized for the largest render size).
+	// Returns the lane index, or -1 (logged; the bridge is deactivated).
 	int AddLane(const char* a_name, const std::array<ID3D12Resource*, kSlots>& a_sources, bool a_createMirror,
-		LaneTiming a_timing = LaneTiming::kPresent);
+		LaneTiming a_timing = LaneTiming::kPresent, bool a_variableExtent = false);
+
+	// Game thread, before the frame's first transfer: the corner of the a_variableExtent lanes this frame
+	// fills (the render size the game drew it at). 0 = the whole lane. Fixed for the frame at its first
+	// transfer and recorded with the slot, so the display side copies the same corner.
+	void SetFrameExtent(UINT a_width, UINT a_height) noexcept
+	{
+		extentWidth = a_width;
+		extentHeight = a_height;
+	}
 
 	[[nodiscard]] ID3D12Resource* Mirror(int a_lane, UINT a_slot) const noexcept;
 
@@ -180,7 +199,9 @@ public:
 	// (the fence object opened on device A) to a_producerValue. Finishes the frame's
 	// transfer: copies every lane the early hooks did not, signals copy-done (the D3D11
 	// gate and the next reuse of the slot wait for it) and updates the statistics.
-	HRESULT Transfer(ID3D12Fence* a_producerFenceA, UINT64 a_producerValue, UINT a_slot);
+	// a_presentQpc: optional QPC when the game thread entered Present (0 = use Transfer's start).
+	HRESULT Transfer(ID3D12Fence* a_producerFenceA, UINT64 a_producerValue, UINT a_slot,
+		LARGE_INTEGER a_presentQpc = {});
 
 	// Called from the frame hook at which this lane group's sources become final (depth and
 	// motion vectors after the world pass, HUD-less after its capture). The first call of a
@@ -275,19 +296,25 @@ public:
 
 	// The render thread holds this while it uses the bridge for a frame (DX12SwapChain::Present and
 	// TransferEarlyLanes), and so does the display thread for B's side of a frame (never across FFX's
-	// Present), so ReleaseDirectCopyForExit, which runs on whichever thread ends the process, never lands in
+	// Present), so OnProcessExit, which runs on whichever thread ends the process, never lands in
 	// the middle of one. Held briefly; the two threads rarely meet on it.
 	[[nodiscard]] std::unique_lock<std::recursive_timed_mutex> LockFrame()
 	{
 		return std::unique_lock<std::recursive_timed_mutex>(frameMutex);
 	}
 
-	// bDirectGPUCopy, at process exit (hooked ExitProcess / TerminateProcess, before any driver unloads):
-	// waits up to 2 s each for the copies in flight, closes the render GPU's views of the display GPU's
-	// VRAM blocks, then frees the blocks. The first build had no such step: the destructors freed the
-	// blocks first, while the drivers were already unloading, and the PC hung on Alt+F4 (2026-11-08).
-	// No-op without direct copy.
-	void ReleaseDirectCopyForExit(const char* a_why) noexcept;
+	// Process exit (hooked ExitProcess / TerminateProcess, any thread, before any driver unloads). Once:
+	// 1. Exiting() turns true and the bridge refuses all work, so no thread submits anything to either GPU.
+	// 2. The display thread drops the frames it has not started and ends (the exit callback).
+	// 3. bDirectGPUCopy: waits (up to 2 s each) until the render GPU's copies into the display GPU's VRAM
+	//    blocks and the display GPU's reads of them have finished. Only when both GPUs are idle, nothing was
+	//    lost and no other thread is inside a frame: closes the render GPU's views, then frees the blocks.
+	//    Otherwise it releases nothing at all, not even the views: closing a view the render GPU's copy
+	//    engine may still write through is as unsafe as freeing a block under it. Windows frees everything
+	//    with the process (the singletons are never destroyed, so no destructor does it later).
+	// The first build had no such step: the destructors freed the blocks first, while the drivers were
+	// already unloading, and the PC hung on Alt+F4 (2026-11-08).
+	void OnProcessExit(const char* a_why) noexcept;
 
 private:
 	struct Lane
@@ -304,7 +331,10 @@ private:
 		winrt::com_ptr<ID3D12Resource> stagingA;
 		winrt::com_ptr<ID3D12Resource> stagingB;
 		std::array<winrt::com_ptr<ID3D12Resource>, kSlots> mirrorB;
+		std::array<ID3D12Resource*, kSlots> verifiedDest{};        // last non-mirror dest verified per slot (B side)
+		std::array<DXGI_FORMAT, kSlots> verifiedDestFormat{};      // ...and its format
 		bool mismatchLogged = false;
+		bool variableExtent = false;  // AddLane a_variableExtent
 
 		// bDirectGPUCopy: B's VRAM block as A sees it, where B reads the lane, and the block's CPU mapping.
 		// Null/-1 when the lane crosses through system memory only.
@@ -332,8 +362,10 @@ private:
 
 		winrt::com_ptr<ID3D12QueryHeap> heap;
 		winrt::com_ptr<ID3D12Resource> readback;
+		const UINT64* mapped = nullptr;  // persistently mapped readback buffer (coherent on x86-64)
 		UINT marks = 0;
 		UINT64 frequency = 0;
+		double qpcPerTick = 0.0;
 		bool calibrated = false;
 		UINT64 calibrationGpu = 0;
 		UINT64 calibrationQpc = 0;
@@ -346,7 +378,7 @@ private:
 		// QPC ticks of every mark of a_slot; a_valid has a bit per mark that was written.
 		// Clears the slot. False when nothing was recorded or the readback failed.
 		bool Read(UINT a_slot, std::array<double, kMaxMarks>& a_qpc, UINT& a_valid);
-		[[nodiscard]] bool Valid() const noexcept { return heap && readback && frequency; }
+		[[nodiscard]] bool Valid() const noexcept { return heap && readback && mapped && frequency; }
 		void Reset() noexcept;
 	};
 
@@ -389,7 +421,19 @@ private:
 	HRESULT CreateSharedHeapPair(UINT64 a_size, winrt::com_ptr<ID3D12Heap>& a_onA,
 		winrt::com_ptr<ID3D12Heap>& a_onB);
 	HRESULT WaitCpu(ID3D12Fence* a_fence, UINT64 a_value);
+	// WaitCpu without the statistics (whose mutex a frozen thread may hold at exit), with its own timeout.
+	static HRESULT WaitFence(ID3D12Fence* a_fence, UINT64 a_value, DWORD a_timeoutMs) noexcept;
 	void Fail(const char* a_where, HRESULT a_hr);
+	// Both devices still work. False once either was removed (logged once; the transport goes off for the
+	// session: MarkGpuLost). Called on errors (Fail) and at exit/shutdown (per-frame polling is commented out).
+	bool CheckDevices() noexcept;
+	void MarkGpuLost(const char* a_which, HRESULT a_reason) noexcept;
+	// Any of the direct copy's cross-GPU memory still exists (A's views, B's blocks or landing heaps, PeerCopy).
+	[[nodiscard]] bool HasDirectMemory() const noexcept;
+
+	// The part of a_lane the frame in a_slot copies: its SetFrameExtent corner for a variable lane, else all.
+	// a_box is the corner; false when it is the whole lane.
+	bool LaneBox(const Lane& a_lane, UINT a_slot, D3D12_BOX& a_box) const noexcept;
 
 	// Records a_source(slot) -> a_dest with a_destState <-> COPY_DEST barriers. a_source is the lane's
 	// staging buffer on B (cross-adapter heap) or its landing heap (direct copy).
@@ -415,9 +459,9 @@ private:
 		return a_lane.blockB ? a_lane.blockB.get() : a_lane.landingB.get();
 	}
 	// Drops every lane's direct-copy resources: A's views first, then B's side. Only with the GPUs idle
-	// (or before any frame ran); a_leaveBlocksToWindows leaks B's GPU upload heaps instead of releasing
-	// them, for an exit where B may still be reading them.
-	void ReleaseDirectLanes(bool a_leaveBlocksToWindows = false) noexcept;
+	// (or before any frame ran). a_leak: the GPUs may still use them, so nothing is released (A's views
+	// included); the lanes forget them and Windows frees them with the process.
+	void ReleaseDirectLanes(bool a_leak = false) noexcept;
 	[[nodiscard]] const char* DirectRouteName() const noexcept;
 	// Set-up failure: system memory for the rest of the session, frame generation unaffected.
 	void DisableDirectCopy();
@@ -461,8 +505,11 @@ private:
 
 	std::atomic<bool> active{ false };  // read by both threads; Fail on either turns it off
 	bool asyncUnpack = true;
-	bool displayThread = false;  // SetDisplayThread
+	std::atomic<bool> displayThread{ false };  // SetDisplayThread
 	ExitCallback exitCallback = nullptr;
+	std::atomic<bool> exiting{ false };  // OnProcessExit started (Exiting)
+	std::atomic<int> exitState{ 0 };     // 0 running, 1 OnProcessExit in progress, 2 done
+	std::atomic<bool> gpuLost{ false };  // MarkGpuLost (GpuLost)
 
 	winrt::com_ptr<ID3D12Device> deviceA;
 	winrt::com_ptr<ID3D12Device> deviceB;
@@ -525,15 +572,21 @@ private:
 
 	// bDirectGPUCopy: the Vulkan side owns the display GPU's VRAM blocks. Declared before `lanes`, so a
 	// destructor run releases the render GPU's heaps on those blocks (in `lanes`) first, and only then
-	// the blocks: never the other way round (see ReleaseDirectCopyForExit).
+	// the blocks: never the other way round (see OnProcessExit).
 	PeerCopy peer;
 
 	std::vector<Lane> lanes;
-	UINT64 bytesPerFrame = 0;
+	UINT64 bytesPerFrame = 0;  // every lane whole
+	// SetFrameExtent: requested by the game thread, latched per slot at the frame's first transfer (B reads
+	// the slot's record, like slotLaneFrame).
+	UINT extentWidth = 0;
+	UINT extentHeight = 0;
+	std::array<UINT, kSlots> slotExtentWidth{};
+	std::array<UINT, kSlots> slotExtentHeight{};
 
 	// bDirectGPUCopy
 	static constexpr UINT64 kCheckStride = 256;  // per lane and slot in the upload buffer; also the space behind the data
-	std::recursive_timed_mutex frameMutex;  // LockFrame / ReleaseDirectCopyForExit
+	std::recursive_timed_mutex frameMutex;  // LockFrame / OnProcessExit
 	std::atomic<bool> directCopy{ false };         // lanes cross through B's VRAM blocks (all set up, guard not tripped)
 	DirectRoute directRoute = DirectRoute::kNone;  // B's side of it, chosen in Initialize
 	std::atomic<bool> directCopyTripped{ false };  // the guard tripped this session (A's check or B's Vulkan submission)
@@ -563,14 +616,15 @@ private:
 	Average statPresentBlock;  // ms the render thread sat in the FFX swap chain's Present
 	Average statLatencyWait;   // ms in the frame-latency wait after it
 	Average statPeerCopy;      // ms, bDirectGPUCopy: B's Vulkan copies of a frame into the landing heaps
+	UINT64 statBytes = 0;         // bytes the render GPU copied (variable lanes: their corner only)
 	UINT64 statDirectFrames = 0;  // frames that crossed directly
 	UINT64 statDirectChecks = 0;  // check values found where A wrote them
 	UINT64 statDirectLate = 0;    // ...missing at the first look (found one frame later)
 	double statCpuSubmitMs = 0.0;
 	UINT64 statMaxLag = 0;
 	UINT64 statCpuWaits = 0;
-	UINT64 statGatePending = 0;  // GateD3D11 found the copy it queues a wait for still running
-	UINT64 statGateCalls = 0;
+	std::atomic<UINT64> statGatePending{ 0 };  // GateD3D11 found the copy it queues a wait for still running
+	std::atomic<UINT64> statGateCalls{ 0 };
 	LARGE_INTEGER statLastLog{};
 	LARGE_INTEGER qpcFrequency{};
 };

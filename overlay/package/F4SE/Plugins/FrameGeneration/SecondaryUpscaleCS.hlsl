@@ -16,10 +16,16 @@
 //              in another format than the game's RGBA8 (an HDR add-on promoted it): copies cannot
 //              convert, a shader store can. Native frames, and every frame without upscaling.
 //
-// Compiled with RENDER_WIDTH, RENDER_HEIGHT, DISPLAY_WIDTH, DISPLAY_HEIGHT defined. All entry
-// points use the same registers; Blit only reads t0, Copy only t1, and both write u0.
+// Compiled with DISPLAY_WIDTH, DISPLAY_HEIGHT defined. The render size changes with the quality mode
+// (the game draws a smaller corner of the same buffers), so it comes per frame in b0, with the scale
+// computed once on the CPU for both GPUs (SecondaryUpscale::MakeBlitConstants). All entry points use the
+// same registers; Blit only reads t0, Copy only t1 (and no b0), and all write u0.
 
-static const uint2 RenderSize = uint2(RENDER_WIDTH, RENDER_HEIGHT);
+cbuffer Frame : register(b0)
+{
+	uint2 RenderSize;  // the scene's corner of t0
+	float2 Scale;      // RenderSize / DisplaySize
+};
 static const uint2 DisplaySize = uint2(DISPLAY_WIDTH, DISPLAY_HEIGHT);
 
 Texture2D<float4> Scene : register(t0);     // the render-resolution scene (the lane both GPUs have)
@@ -32,8 +38,7 @@ RWTexture2D<float4> Output : register(u0);
 // centres map onto pixel centres.
 float4 SceneBilinear(uint2 a_pixel)
 {
-	precise float2 scale = float2(RenderSize) / float2(DisplaySize);
-	precise float2 position = (float2(a_pixel) + 0.5) * scale - 0.5;
+	precise float2 position = (float2(a_pixel) + 0.5) * Scale - 0.5;
 	position = clamp(position, 0.0, float2(RenderSize - 1));
 
 	uint2 i0 = uint2(position);  // position >= 0, so truncation is floor

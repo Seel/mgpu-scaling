@@ -50,8 +50,10 @@ public:
 
 	static SecondaryUpscale* GetSingleton()
 	{
-		static SecondaryUpscale singleton;
-		return &singleton;
+		// Never destroyed: at DLL_PROCESS_DETACH of an ending process the GPU drivers are already gone, and a
+		// destructor would release D3D12 objects into them (CrossAdapterBridge::OnProcessExit).
+		static SecondaryUpscale* singleton = new SecondaryUpscale();
+		return singleton;
 	}
 
 	// At swap-chain creation, after the FSR frame-generation contexts. When the upscaler's settings
@@ -88,11 +90,34 @@ public:
 	[[nodiscard]] DXGI_FORMAT DisplayFormat() const noexcept { return displayFormat; }
 	// Frames can be upscaled: planned, lanes bound, nothing has failed.
 	[[nodiscard]] bool Ready() const noexcept { return planned && bound && !failed.load(std::memory_order_relaxed); }
+	// The largest render size of the session (the lanes and FSR 4.1's context are sized for it): Quality's,
+	// or the display size when the game started in Native AA. Each frame may render smaller (FrameWidth).
 	[[nodiscard]] UINT RenderWidth() const noexcept { return renderWidth; }
 	[[nodiscard]] UINT RenderHeight() const noexcept { return renderHeight; }
+	// The render size of the frame upscaled in a_slot (BeginFrame), for frame generation's inputs.
+	[[nodiscard]] UINT FrameWidth(UINT a_slot) const noexcept { return a_slot < kSlots ? params[a_slot].renderWidth : renderWidth; }
+	[[nodiscard]] UINT FrameHeight(UINT a_slot) const noexcept { return a_slot < kSlots ? params[a_slot].renderHeight : renderHeight; }
 
-	// The upscaler asks every frame before it renders at a_width x a_height.
+	// The upscaler asks every frame before it renders at a_width x a_height: any size up to RenderWidth x
+	// RenderHeight (the quality mode can be changed in game).
 	bool ReadyFor(uint32_t a_width, uint32_t a_height);
+
+	// SecondaryUpscaleCS.hlsl's b0: the frame's render size and the scale from display to render pixels.
+	// Computed on the CPU, once, for both GPUs: the render GPU's Blit and the display GPU's Composite must
+	// rebuild the same background bit for bit.
+	struct BlitConstants
+	{
+		UINT renderWidth;
+		UINT renderHeight;
+		float scaleX;
+		float scaleY;
+	};
+	static BlitConstants MakeBlitConstants(UINT a_renderWidth, UINT a_renderHeight, UINT a_displayWidth,
+		UINT a_displayHeight) noexcept
+	{
+		return { a_renderWidth, a_renderHeight, static_cast<float>(a_renderWidth) / static_cast<float>(a_displayWidth),
+			static_cast<float>(a_renderHeight) / static_cast<float>(a_displayHeight) };
+	}
 
 	// The finished frame's lane (CreateInterop), and the scene/depth/motion-vector lanes
 	// (CreateFrameGenerationResources). BindLanes false (logged) means frames cannot be upscaled.
@@ -104,8 +129,9 @@ public:
 	void Fail(const char* a_reason);
 
 	// PostDisplay of a frame the render GPU drew for upscaling, after its scene lane was sent (game
-	// thread): records the frame's jitter, sharpness and camera. Submit queues the upscale.
-	void BeginFrame(UINT a_slot, float a_jitterX, float a_jitterY, float a_sharpness);
+	// thread): records the frame's render size, jitter, sharpness and camera. Submit queues the upscale.
+	void BeginFrame(UINT a_slot, UINT a_renderWidth, UINT a_renderHeight, float a_jitterX, float a_jitterY,
+		float a_sharpness);
 	// Right after BeginFrame (DX12SwapChain::StartUpscale, on the thread that does the display GPU's
 	// work): queues the upscale if the three lanes' reads are queued already; FinishSubmit retries.
 	void Submit(UINT a_slot);
@@ -135,6 +161,8 @@ private:
 
 	struct FrameParams
 	{
+		UINT renderWidth = 0;  // the frame's render size (the lanes' top-left corner it fills)
+		UINT renderHeight = 0;
 		float jitterX = 0.0f;
 		float jitterY = 0.0f;
 		float sharpness = 0.0f;
@@ -178,9 +206,11 @@ private:
 	UINT renderHeight = 0;
 	UINT displayWidth = 0;
 	UINT displayHeight = 0;
-	int qualityMode = 1;
+	int qualityMode = 1;     // at game start
+	int maxQualityMode = 1;  // the mode whose render size everything is sized for (PlanUpscale)
 
 	int finalLane = -1;
+	bool hasFinalMirror = false;
 	int sceneLane = -1;
 	int depthLane = -1;
 	int motionLane = -1;
@@ -207,11 +237,15 @@ private:
 	std::array<FrameParams, kSlots> params{};
 	bool lastFrameUpscaled = false;
 	LARGE_INTEGER lastDispatch{};
+	UINT lastRenderWidth = 0;  // the previous upscale's render size: a change resets FSR 4.1's history
+	UINT lastRenderHeight = 0;
 
 	// Timestamps on the direct queue (durations only).
 	winrt::com_ptr<ID3D12QueryHeap> queryHeap;
 	winrt::com_ptr<ID3D12Resource> readback;
+	const UINT64* readbackMapped = nullptr;  // persistently mapped readback buffer
 	UINT64 timestampFrequency = 0;
+	double timestampToMs = 0.0;
 	std::array<UINT, kSlots> written{};  // bit per mark recorded since the slot was last read
 
 	struct Average

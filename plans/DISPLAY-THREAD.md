@@ -125,7 +125,7 @@ ms`); this replaces `render thread blocked: FFX Present`. The GPU-side guards st
   around the B-side entry points. Never hold it across FFX Present or a CPU wait that the other thread
   could need to finish.
 - **Direct copy's frame lock** (`LockFrame`, a recursive timed mutex held for the whole Present and in
-  `TransferEarlyLanes` today, and taken by `ReleaseDirectCopyForExit` at process exit): the exit path
+  `TransferEarlyLanes` today, and taken by `ReleaseDirectCopyForExit` (now `OnProcessExit`) at process exit): the exit path
   must wait for both threads' bridge work.
   Either both threads take it around their bridge calls, or the exit path stops the display thread
   first (it already waits up to 2 s for the GPUs).

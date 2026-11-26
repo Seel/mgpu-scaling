@@ -88,9 +88,10 @@ bool SecondaryUpscale::Initialize(ID3D12Device* a_device, ID3D12CommandQueue* a_
 			planned = true;
 			converting = convert;
 			QueryPerformanceCounter(&statLastLog);
-			REX::INFO("[FSR4] upscaling on the display GPU: the game renders {}x{} ({}), FSR {} upscales to {}x{}{}", renderWidth,
-				renderHeight, kQualityName[qualityMode], FidelityFX::GetSingleton()->upscalerProvider, displayWidth, displayHeight,
-				convert ? std::format(", composited in {}", FormatName(a_displayFormat)) : std::string{});
+			REX::INFO("[FSR4] upscaling on the display GPU: FSR {} upscales to {}x{}, the game renders at most {}x{} ({}); "
+					  "the quality mode can be changed in game up to that{}",
+				FidelityFX::GetSingleton()->upscalerProvider, displayWidth, displayHeight, renderWidth, renderHeight,
+				kQualityName[maxQualityMode], convert ? std::format(", composited in {}", FormatName(a_displayFormat)) : std::string{});
 			return true;
 		}
 	}
@@ -211,6 +212,12 @@ bool SecondaryUpscale::PlanUpscale()
 		return false;
 	}
 	qualityMode = std::clamp(static_cast<int>(ini.GetLongValue(mgpu::kUpscalingSection, "iQualityMode", 1)), 0, 4);
+	// Everything is sized for the largest render size the quality mode can be switched to in game: Quality's,
+	// or the full display size when the game starts in Native AA (that one would make every lane and VRAM
+	// block display-sized, 2.25 times Quality's, for a mode that only anti-aliases). Smaller modes use the
+	// top-left corner of the same buffers, so Quality, Balanced, Performance and Ultra Performance switch live.
+	constexpr int kLargestLiveMode = 1;  // Quality
+	maxQualityMode = (std::min)(qualityMode, kLargestLiveMode);
 
 	// The upscaler renders the frames this upscales; it is off when another Upscaling.dll is loaded.
 	if (!mgpu::UpscalerActive()) {
@@ -226,7 +233,7 @@ bool SecondaryUpscale::PlanUpscale()
 	}
 
 	// The arithmetic Upscaling.dll uses for its render targets and jitter.
-	const float scale = 1.0f / kUpscaleRatio[qualityMode];
+	const float scale = 1.0f / kUpscaleRatio[maxQualityMode];
 	renderWidth = static_cast<UINT>(static_cast<float>(displayWidth) * scale);
 	renderHeight = static_cast<UINT>(static_cast<float>(displayHeight) * scale);
 	return true;
@@ -234,12 +241,11 @@ bool SecondaryUpscale::PlanUpscale()
 
 bool SecondaryUpscale::CreateComputePipeline(const char* a_entry, winrt::com_ptr<ID3D12PipelineState>& a_pipeline)
 {
-	const std::string renderW = std::to_string(renderWidth);
-	const std::string renderH = std::to_string(renderHeight);
+	// The render size changes with the quality mode: it comes per frame in b0 (BlitConstants).
 	const std::string displayW = std::to_string(displayWidth);
 	const std::string displayH = std::to_string(displayHeight);
-	const D3D_SHADER_MACRO defines[] = { { "RENDER_WIDTH", renderW.c_str() }, { "RENDER_HEIGHT", renderH.c_str() },
-		{ "DISPLAY_WIDTH", displayW.c_str() }, { "DISPLAY_HEIGHT", displayH.c_str() }, { nullptr, nullptr } };
+	const D3D_SHADER_MACRO defines[] = { { "DISPLAY_WIDTH", displayW.c_str() }, { "DISPLAY_HEIGHT", displayH.c_str() },
+		{ nullptr, nullptr } };
 
 	winrt::com_ptr<ID3DBlob> shader;
 	winrt::com_ptr<ID3DBlob> errors;
@@ -291,15 +297,20 @@ bool SecondaryUpscale::CreatePipeline(bool a_upscale)
 	ranges[1].NumDescriptors = 1;
 	ranges[1].OffsetInDescriptorsFromTableStart = 3;
 
-	D3D12_ROOT_PARAMETER parameter{};
-	parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-	parameter.DescriptorTable.NumDescriptorRanges = 2;
-	parameter.DescriptorTable.pDescriptorRanges = ranges;
-	parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+	D3D12_ROOT_PARAMETER parameters[2]{};
+	parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	parameters[0].DescriptorTable.NumDescriptorRanges = 2;
+	parameters[0].DescriptorTable.pDescriptorRanges = ranges;
+	parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+	// b0: the frame's render size and the background scale (BlitConstants); Composite only.
+	parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+	parameters[1].Constants.ShaderRegister = 0;
+	parameters[1].Constants.Num32BitValues = sizeof(BlitConstants) / sizeof(UINT);
+	parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
 	D3D12_ROOT_SIGNATURE_DESC rootDesc{};
-	rootDesc.NumParameters = 1;
-	rootDesc.pParameters = &parameter;
+	rootDesc.NumParameters = 2;
+	rootDesc.pParameters = parameters;
 
 	winrt::com_ptr<ID3DBlob> serialized;
 	winrt::com_ptr<ID3DBlob> rootErrors;
@@ -397,6 +408,18 @@ bool SecondaryUpscale::CreatePipeline(bool a_upscale)
 			queryHeap = nullptr;
 			readback = nullptr;
 			REX::INFO("[FSR4] timestamps unavailable; upscale time will not be reported");
+		} else {
+			const D3D12_RANGE fullRange{ 0, static_cast<SIZE_T>(bufferDesc.Width) };
+			void* ptr = nullptr;
+			if (SUCCEEDED(readback->Map(0, &fullRange, &ptr)) && ptr) {
+				readbackMapped = static_cast<const UINT64*>(ptr);
+				timestampToMs = 1000.0 / static_cast<double>(timestampFrequency);
+			} else {
+				queryHeap = nullptr;
+				readback = nullptr;
+				readbackMapped = nullptr;
+				REX::INFO("[FSR4] timestamps unavailable (readback Map failed); upscale time will not be reported");
+			}
 		}
 	}
 	return true;
@@ -407,12 +430,16 @@ bool SecondaryUpscale::ReadyFor(uint32_t a_width, uint32_t a_height)
 	// Lanes are bound at the first frame hook, which comes after this question for that frame.
 	if (!planned || failed || !CrossAdapterBridge::GetSingleton()->IsActive())
 		return false;
-	if (a_width == renderWidth && a_height == renderHeight)
+	// Any render size up to the one everything was sized for: the lanes carry its top-left corner.
+	if (a_width && a_height && a_width <= renderWidth && a_height <= renderHeight) {
+		loggedSizeMismatch = false;
 		return true;
+	}
 	if (!loggedSizeMismatch) {
-		REX::WARN("[FSR4] Upscaling.dll now renders {}x{}, but this session's buffers and FSR 4.1 context are {}x{} "
-				  "(iQualityMode changed?); full resolution until the game is restarted",
-			a_width, a_height, renderWidth, renderHeight);
+		REX::WARN("[FSR4] Upscaling.dll now renders {}x{}, but this session's buffers and FSR 4.1 context hold at most "
+				  "{}x{} ({}); native resolution with TAA while that mode is set. Native AA is only upscaled on the "
+				  "display GPU when the game starts in it",
+			a_width, a_height, renderWidth, renderHeight, kQualityName[maxQualityMode]);
 		loggedSizeMismatch = true;
 	}
 	return false;
@@ -425,21 +452,20 @@ UINT SecondaryUpscale::Slots() const noexcept
 
 bool SecondaryUpscale::HasFinalMirror() const noexcept
 {
-	auto bridge = CrossAdapterBridge::GetSingleton();
-	if (!OwnsPresent() || finalLane < 0)
-		return false;
-	for (UINT slot = 0; slot < Slots(); ++slot)
-		if (!bridge->Mirror(finalLane, slot))
-			return false;
-	return true;
+	return hasFinalMirror && OwnsPresent();
 }
 
 void SecondaryUpscale::SetFinalLane(int a_lane)
 {
 	finalLane = a_lane;
+	auto bridge = CrossAdapterBridge::GetSingleton();
+	hasFinalMirror = OwnsPresent() && finalLane >= 0;
+	for (UINT slot = 0; hasFinalMirror && slot < Slots(); ++slot)
+		hasFinalMirror = bridge->Mirror(finalLane, slot) != nullptr;
 	// Conversion only: no other lane is bound, so the finished frame's descriptors are written now.
 	if (converting && !planned && !WriteFinishedDescriptors()) {
 		converting = false;
+		hasFinalMirror = false;
 		REX::CRITICAL("[FG-GPU1] the finished frame has no mirror on the display GPU; the {} swap chain gets no frames",
 			FormatName(displayFormat));
 	}
@@ -543,17 +569,22 @@ void SecondaryUpscale::Fail(const char* a_reason)
 			a_reason);
 }
 
-void SecondaryUpscale::BeginFrame(UINT a_slot, float a_jitterX, float a_jitterY, float a_sharpness)
+void SecondaryUpscale::BeginFrame(UINT a_slot, UINT a_renderWidth, UINT a_renderHeight, float a_jitterX, float a_jitterY,
+	float a_sharpness)
 {
 	if (!Ready() || a_slot >= kSlots)
 		return;
 
 	auto& p = params[a_slot];
+	p.renderWidth = (std::clamp)(a_renderWidth, 1u, renderWidth);
+	p.renderHeight = (std::clamp)(a_renderHeight, 1u, renderHeight);
 	p.jitterX = a_jitterX;
 	p.jitterY = a_jitterY;
 	p.sharpness = std::clamp(a_sharpness, 0.0f, 1.0f);
-	p.cameraNear = *(float*)REL::ID({ 57985, 2712882, 2712882 }).address();
-	p.cameraFar = *(float*)REL::ID({ 958877, 2712883, 2712883 }).address();
+	static const auto* cameraNear = reinterpret_cast<const float*>(REL::ID({ 57985, 2712882, 2712882 }).address());
+	static const auto* cameraFar = reinterpret_cast<const float*>(REL::ID({ 958877, 2712883, 2712883 }).address());
+	p.cameraNear = *cameraNear;
+	p.cameraFar = *cameraFar;
 	p.fovY = FidelityFX::VerticalFov();  // latched in the world pass
 	QueryPerformanceCounter(&p.qpc);
 
@@ -628,16 +659,26 @@ bool SecondaryUpscale::TrySubmit(UINT a_slot)
 	// The frame time between the frames' PostDisplay on the game thread, not between these submissions:
 	// on the display thread they can be queued later and in bursts.
 	const auto& p = params[a_slot];
-	LARGE_INTEGER frequency{};
-	QueryPerformanceFrequency(&frequency);
+	static const double qpcToMs = [] {
+		LARGE_INTEGER f{};
+		QueryPerformanceFrequency(&f);
+		return 1000.0 / static_cast<double>(f.QuadPart);
+	}();
 	const double deltaMs = lastDispatch.QuadPart ?
-	                           static_cast<double>(p.qpc.QuadPart - lastDispatch.QuadPart) * 1000.0 / static_cast<double>(frequency.QuadPart) :
+	                           static_cast<double>(p.qpc.QuadPart - lastDispatch.QuadPart) * qpcToMs :
 	                           0.0;
 	lastDispatch = p.qpc;
-	// History is only valid across consecutive upscaled frames (menus and loading render natively).
-	const bool reset = !lastFrameUpscaled || deltaMs <= 0.0 || deltaMs > 250.0;
+	// History is only valid across consecutive upscaled frames (menus and loading render natively), and
+	// at one render size (the quality mode was changed in game).
+	const bool resized = p.renderWidth != lastRenderWidth || p.renderHeight != lastRenderHeight;
+	const bool reset = !lastFrameUpscaled || deltaMs <= 0.0 || deltaMs > 250.0 || resized;
 	if (reset)
 		++statResets;
+	if (resized && lastRenderWidth)
+		REX::INFO("[FSR4] render size {}x{} -> {}x{} (quality mode changed in game); FSR 4.1 history reset", lastRenderWidth,
+			lastRenderHeight, p.renderWidth, p.renderHeight);
+	lastRenderWidth = p.renderWidth;
+	lastRenderHeight = p.renderHeight;
 
 	ffx::DispatchDescUpscale dispatch{};
 	dispatch.commandList = list.get();
@@ -646,12 +687,13 @@ bool SecondaryUpscale::TrySubmit(UINT a_slot)
 	dispatch.motionVectors = ffxApiGetResourceDX12(motion, FFX_API_RESOURCE_STATE_COMPUTE_READ);
 	dispatch.output = ffxApiGetResourceDX12(output, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
 	// Upscaling.dll's conventions for FSR: jitter in render pixels, negated; motion vectors in UV
-	// units, so their scale is the render size.
+	// units, so their scale is the render size. The inputs are the lanes' mirrors, sized for the largest
+	// render size: FSR reads the frame's top-left renderSize corner of them.
 	dispatch.jitterOffset.x = -p.jitterX;
 	dispatch.jitterOffset.y = -p.jitterY;
-	dispatch.motionVectorScale.x = static_cast<float>(renderWidth);
-	dispatch.motionVectorScale.y = static_cast<float>(renderHeight);
-	dispatch.renderSize = { renderWidth, renderHeight };
+	dispatch.motionVectorScale.x = static_cast<float>(p.renderWidth);
+	dispatch.motionVectorScale.y = static_cast<float>(p.renderHeight);
+	dispatch.renderSize = { p.renderWidth, p.renderHeight };
 	dispatch.upscaleSize = { displayWidth, displayHeight };
 	dispatch.enableSharpening = p.sharpness > 0.0f;
 	dispatch.sharpness = p.sharpness;
@@ -696,7 +738,7 @@ bool SecondaryUpscale::TrySubmit(UINT a_slot)
 
 	if (!loggedFirstDispatch) {
 		REX::INFO("[FSR4] first upscale: {}x{} -> {}x{}, jitter ({:.3f}, {:.3f}), sharpness {:.2f}, near {} far {} fovY {:.3f}",
-			renderWidth, renderHeight, displayWidth, displayHeight, -p.jitterX, -p.jitterY, p.sharpness, p.cameraNear,
+			p.renderWidth, p.renderHeight, displayWidth, displayHeight, -p.jitterX, -p.jitterY, p.sharpness, p.cameraNear,
 			p.cameraFar, p.fovY);
 		loggedFirstDispatch = true;
 	}
@@ -743,6 +785,11 @@ void SecondaryUpscale::RecordPresent(ID3D12GraphicsCommandList* a_list, UINT a_s
 		D3D12_GPU_DESCRIPTOR_HANDLE table = descriptors->GetGPUDescriptorHandleForHeapStart();
 		table.ptr += static_cast<UINT64>(a_slot * kDescriptorsPerSlot) * descriptorSize;
 		a_list->SetComputeRootDescriptorTable(0, table);
+		// The frame's render size, and the scale both GPUs' background is rebuilt with, computed here once
+		// so the render GPU's Blit gets the same bits (Upscaling::FillFrameBufferFromScene does the same).
+		const BlitConstants constants = MakeBlitConstants(params[a_slot].renderWidth, params[a_slot].renderHeight,
+			displayWidth, displayHeight);
+		a_list->SetComputeRoot32BitConstants(1, 4, &constants, 0);
 		a_list->Dispatch((displayWidth + 7) / 8, (displayHeight + 7) / 8, 1);
 
 		const D3D12_RESOURCE_BARRIER after[5] = {
@@ -844,26 +891,18 @@ void SecondaryUpscale::EndFrame(UINT a_slot, bool a_upscaled)
 
 void SecondaryUpscale::CollectTimings(UINT a_slot)
 {
-	if (!queryHeap || !readback || !written[a_slot])
+	if (!queryHeap || !readbackMapped || !written[a_slot])
 		return;
 	if (!CrossAdapterBridge::GetSingleton()->DisplayListDone(a_slot))
 		return;  // keep the marks for the next try
 
 	const UINT marks = written[a_slot];
 	written[a_slot] = 0;
-	D3D12_RANGE range{ sizeof(UINT64) * a_slot * kMarks, sizeof(UINT64) * (a_slot + 1) * kMarks };
-	void* data = nullptr;
-	if (FAILED(readback->Map(0, &range, &data)) || !data)
-		return;
-	UINT64 ticks[kMarks]{};
-	std::memcpy(ticks, static_cast<const std::uint8_t*>(data) + range.Begin, sizeof(ticks));
-	D3D12_RANGE nothing{ 0, 0 };
-	readback->Unmap(0, &nothing);
+	const UINT64* ticks = readbackMapped + static_cast<size_t>(a_slot) * kMarks;
 
-	const double toMs = 1000.0 / static_cast<double>(timestampFrequency);
 	const auto span = [&](UINT a_begin, UINT a_end, Average& a_stat) {
 		if ((marks & (1u << a_begin)) && (marks & (1u << a_end)) && ticks[a_end] >= ticks[a_begin])
-			a_stat.Add(static_cast<double>(ticks[a_end] - ticks[a_begin]) * toMs);
+			a_stat.Add(static_cast<double>(ticks[a_end] - ticks[a_begin]) * timestampToMs);
 	};
 	span(kMarkUpscaleBegin, kMarkUpscaleEnd, statUpscale);
 	if (marks & (1u << 31))
@@ -874,17 +913,21 @@ void SecondaryUpscale::LogStats()
 {
 	if (!planned)
 		return;
+	static const LONGLONG tenSeconds = [] {
+		LARGE_INTEGER f{};
+		QueryPerformanceFrequency(&f);
+		return 10 * f.QuadPart;
+	}();
 	LARGE_INTEGER now{};
-	LARGE_INTEGER frequency{};
 	QueryPerformanceCounter(&now);
-	QueryPerformanceFrequency(&frequency);
-	if (static_cast<double>(now.QuadPart - statLastLog.QuadPart) < 10.0 * static_cast<double>(frequency.QuadPart))
+	if (now.QuadPart - statLastLog.QuadPart < tenSeconds)
 		return;
 	statLastLog = now;
 
 	REX::INFO("[FSR4] {}x{} -> {}x{}: {} frames upscaled, {} at full resolution, {} history resets | FSR {} on the display GPU "
 			  "avg {:.2f} ms max {:.2f} ms | UI composite + copy avg {:.2f} ms max {:.2f} ms{}",
-		renderWidth, renderHeight, displayWidth, displayHeight, statUpscaled, statNative, statResets,
+		lastRenderWidth ? lastRenderWidth : renderWidth, lastRenderWidth ? lastRenderHeight : renderHeight, displayWidth,
+		displayHeight, statUpscaled, statNative, statResets,
 		FidelityFX::GetSingleton()->upscalerProvider, statUpscale.Mean(), statUpscale.max, statComposite.Mean(),
 		statComposite.max, failed ? " | OFF (see the CRITICAL line above)" : "");
 	statUpscale = {};
@@ -915,4 +958,9 @@ extern "C" void FGGPU1_SetSecondaryUpscale(bool a_active, uint32_t a_renderWidth
 	frame.jitterY = a_jitterY;
 	frame.sharpness = a_sharpness;
 	frame.captured = false;
+}
+
+extern "C" void FGGPU1_RequestSettingsReload() noexcept
+{
+	Upscaling::GetSingleton()->RequestSettingsReload();
 }

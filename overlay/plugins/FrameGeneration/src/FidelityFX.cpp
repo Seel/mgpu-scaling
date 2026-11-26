@@ -184,11 +184,18 @@ namespace
 			REX::INFO("[FSR] {} loaded from {}", Narrow(a_name), Narrow(path));
 	}
 
-	float Component(const __m128& a_v, int a_i)
+	float Component(const __m128& a_v, int a_i) noexcept
 	{
-		alignas(16) float f[4];
-		_mm_store_ps(f, a_v);
-		return f[a_i];
+		switch (a_i) {
+		case 0:
+			return _mm_cvtss_f32(a_v);
+		case 1:
+			return _mm_cvtss_f32(_mm_shuffle_ps(a_v, a_v, _MM_SHUFFLE(1, 1, 1, 1)));
+		case 2:
+			return _mm_cvtss_f32(_mm_shuffle_ps(a_v, a_v, _MM_SHUFFLE(2, 2, 2, 2)));
+		default:
+			return _mm_cvtss_f32(_mm_shuffle_ps(a_v, a_v, _MM_SHUFFLE(3, 3, 3, 3)));
+		}
 	}
 
 	void StoreUnit(float (&a_out)[3], const __m128& a_v)
@@ -587,12 +594,14 @@ void FidelityFX::SampleWorldCameraFov(float a_aspect, const char* a_where)
 
 	const auto& cache = gameViewport->cameraDataCache;
 	const std::uint32_t count = static_cast<std::uint32_t>(cache.size());
-	float best = 0.0f;
+	// 2 * atan(1 / p11) decreases strictly with p11 > 0: find the smallest p11 first, then call atan once.
+	float bestP11 = 0.0f;
 	for (std::uint32_t i = 0; i < count && i < 64; ++i) {
 		const Candidate c = inspect(cache[i]);
-		if (c.jitter && c.perspective)
-			best = (std::max)(best, 2.0f * std::atan(1.0f / c.p11));
+		if (c.jitter && c.perspective && (bestP11 == 0.0f || c.p11 < bestP11))
+			bestP11 = c.p11;
 	}
+	const float best = bestP11 > 0.0f ? 2.0f * std::atan(1.0f / bestP11) : 0.0f;
 
 	const auto report = [&](const char* a_what, float a_fov) {
 		if (fovLogLines > 40)
@@ -663,8 +672,10 @@ void FidelityFX::CaptureGameState(FrameInputs& a_inputs)
 	a_inputs.offsetY = gameViewport->offsetY;
 	a_inputs.dynamicWidthRatio = renderTargetManager->dynamicWidthRatio;
 	a_inputs.dynamicHeightRatio = renderTargetManager->dynamicHeightRatio;
-	a_inputs.cameraNear = *(float*)REL::ID({ 57985, 2712882, 2712882 }).address();
-	a_inputs.cameraFar = *(float*)REL::ID({ 958877, 2712883, 2712883 }).address();
+	static const auto* cameraNear = reinterpret_cast<const float*>(REL::ID({ 57985, 2712882, 2712882 }).address());
+	static const auto* cameraFar = reinterpret_cast<const float*>(REL::ID({ 958877, 2712883, 2712883 }).address());
+	a_inputs.cameraNear = *cameraNear;
+	a_inputs.cameraFar = *cameraFar;
 
 	// Fallout 4 renders camera-relative: the view matrix carries no translation, and
 	// posAdjust is the camera's world position (the DLSS-G path uses it the same way).

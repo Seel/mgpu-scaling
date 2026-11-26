@@ -279,14 +279,14 @@ namespace
 
 	void NTAPI ExitUserProcessHook(LONG a_status)
 	{
-		CrossAdapterBridge::GetSingleton()->ReleaseDirectCopyForExit("the game is exiting");
+		CrossAdapterBridge::GetSingleton()->OnProcessExit("the game is exiting");
 		exitUserProcessOriginal(a_status);
 	}
 
 	BOOL WINAPI TerminateProcessHook(HANDLE a_process, UINT a_exitCode)
 	{
 		if (a_process == GetCurrentProcess() || GetProcessId(a_process) == GetCurrentProcessId())
-			CrossAdapterBridge::GetSingleton()->ReleaseDirectCopyForExit("the game is terminating itself");
+			CrossAdapterBridge::GetSingleton()->OnProcessExit("the game is terminating itself");
 		return terminateProcessOriginal(a_process, a_exitCode);
 	}
 
@@ -580,6 +580,8 @@ winrt::com_ptr<IDXGIAdapter1> CrossAdapterBridge::SelectSecondaryAdapter(IDXGIAd
 
 void CrossAdapterBridge::Fail(const char* a_where, HRESULT a_hr)
 {
+	// A call usually fails because a GPU was reset: then nothing may cross any more (MarkGpuLost logs it).
+	CheckDevices();
 	if (active.exchange(false))
 		REX::CRITICAL("[FG-GPU1] {} failed (hr={:#010x}); cross-adapter transport disabled", a_where,
 			static_cast<std::uint32_t>(a_hr));
@@ -687,6 +689,58 @@ HRESULT CrossAdapterBridge::WaitCpu(ID3D12Fence* a_fence, UINT64 a_value)
 	return S_OK;
 }
 
+HRESULT CrossAdapterBridge::WaitFence(ID3D12Fence* a_fence, UINT64 a_value, DWORD a_timeoutMs) noexcept
+{
+	if (!a_fence || a_fence->GetCompletedValue() >= a_value)
+		return S_OK;
+	const HANDLE event = ThreadFenceEvent();
+	if (!event)
+		return HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE);
+	const HRESULT hr = a_fence->SetEventOnCompletion(a_value, event);
+	if (FAILED(hr))
+		return hr;
+	return WaitForSingleObject(event, a_timeoutMs) == WAIT_OBJECT_0 ? S_OK : HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+}
+
+bool CrossAdapterBridge::CheckDevices() noexcept
+{
+	if (gpuLost.load(std::memory_order_acquire))
+		return false;
+	// S_OK while the device works; the removal reason once a reset (TDR) or a fault removed it.
+	const HRESULT a = deviceA ? deviceA->GetDeviceRemovedReason() : S_OK;
+	const HRESULT b = deviceB ? deviceB->GetDeviceRemovedReason() : S_OK;
+	if (a == S_OK && b == S_OK)
+		return true;
+	if (a != S_OK)
+		MarkGpuLost("render", a);
+	else
+		MarkGpuLost("display", b);
+	return false;
+}
+
+void CrossAdapterBridge::MarkGpuLost(const char* a_which, HRESULT a_reason) noexcept
+{
+	// The GPU that was reset may hand its VRAM out again (or move the blocks) while the render GPU still
+	// writes to where they were, and a CPU read of its VRAM during the reset can stall the bus. So: no
+	// more copies between the GPUs, no more reads of the blocks, and they are never released.
+	directCopy = false;
+	active = false;
+	if (gpuLost.exchange(true))
+		return;
+	REX::CRITICAL("[FG-GPU1] the {} GPU was lost (device removed, reason {:#010x}: a driver reset after a hang, or a GPU "
+				  "fault). Nothing crosses between the GPUs from now on and the display GPU's VRAM blocks are left alone; "
+				  "restart the game",
+		a_which, static_cast<std::uint32_t>(a_reason));
+}
+
+bool CrossAdapterBridge::HasDirectMemory() const noexcept
+{
+	for (const auto& lane : lanes)
+		if (lane.peerHeapA || lane.peerStagingA || lane.blockHeapB || lane.blockB || lane.landingHeapB)
+			return true;
+	return peer.Ready();
+}
+
 // ---------------------------------------------------------------------------------------
 // GpuTimer
 
@@ -729,9 +783,19 @@ bool CrossAdapterBridge::GpuTimer::Create(ID3D12Device* a_device, ID3D12CommandQ
 		Reset();
 		return false;
 	}
+	const D3D12_RANGE fullRange{ 0, static_cast<SIZE_T>(bufferDesc.Width) };
+	void* ptr = nullptr;
+	if (FAILED(readback->Map(0, &fullRange, &ptr)) || !ptr) {
+		Reset();
+		return false;
+	}
+	mapped = static_cast<const UINT64*>(ptr);
 
+	LARGE_INTEGER qpcPerSecond{};
+	QueryPerformanceFrequency(&qpcPerSecond);
 	marks = a_marks;
 	frequency = ticksPerSecond;
+	qpcPerTick = static_cast<double>(qpcPerSecond.QuadPart) / static_cast<double>(frequency);
 	Calibrate(a_queue);
 	return true;
 }
@@ -773,15 +837,7 @@ bool CrossAdapterBridge::GpuTimer::Read(UINT a_slot, std::array<double, kMaxMark
 	const UINT mask = written[a_slot];
 	written[a_slot] = 0;
 
-	const D3D12_RANGE range{ sizeof(UINT64) * a_slot * marks, sizeof(UINT64) * (a_slot * marks + marks) };
-	void* mapped = nullptr;
-	if (FAILED(readback->Map(0, &range, &mapped)))
-		return false;
-	const auto* ticks = reinterpret_cast<const UINT64*>(static_cast<const std::uint8_t*>(mapped) + range.Begin);
-
-	LARGE_INTEGER qpcPerSecond{};
-	QueryPerformanceFrequency(&qpcPerSecond);
-	const double qpcPerTick = static_cast<double>(qpcPerSecond.QuadPart) / static_cast<double>(frequency);
+	const UINT64* ticks = mapped + static_cast<size_t>(a_slot) * marks;
 	for (UINT mark = 0; mark < marks; ++mark) {
 		if (!(mask & (1u << mark)))
 			continue;
@@ -790,18 +846,22 @@ bool CrossAdapterBridge::GpuTimer::Read(UINT a_slot, std::array<double, kMaxMark
 		a_qpc[mark] = static_cast<double>(calibrationQpc) + static_cast<double>(sinceCalibration) * qpcPerTick;
 	}
 
-	const D3D12_RANGE nothingWritten{ 0, 0 };
-	readback->Unmap(0, &nothingWritten);
 	a_valid = mask;
 	return true;
 }
 
 void CrossAdapterBridge::GpuTimer::Reset() noexcept
 {
+	if (readback && mapped) {
+		const D3D12_RANGE nothingWritten{ 0, 0 };
+		readback->Unmap(0, &nothingWritten);
+	}
+	mapped = nullptr;
 	heap = nullptr;
 	readback = nullptr;
 	marks = 0;
 	frequency = 0;
+	qpcPerTick = 0.0;
 	calibrated = false;
 	calibrationGpu = 0;
 	calibrationQpc = 0;
@@ -1006,7 +1066,7 @@ void CrossAdapterBridge::SetDisplayQueue(ID3D12CommandQueue* a_queueB)
 }
 
 int CrossAdapterBridge::AddLane(const char* a_name, const std::array<ID3D12Resource*, kSlots>& a_sources,
-	bool a_createMirror, LaneTiming a_timing)
+	bool a_createMirror, LaneTiming a_timing, bool a_variableExtent)
 {
 	if (!active)
 		return -1;
@@ -1024,6 +1084,7 @@ int CrossAdapterBridge::AddLane(const char* a_name, const std::array<ID3D12Resou
 	Lane lane;
 	lane.name = a_name;
 	lane.timing = a_timing;
+	lane.variableExtent = a_variableExtent;
 	for (UINT slot = 0; slot < slotCount; ++slot)
 		lane.sourceA[slot].copy_from(a_sources[slot]);
 	lane.desc = a_sources[0]->GetDesc();
@@ -1107,11 +1168,12 @@ int CrossAdapterBridge::AddLane(const char* a_name, const std::array<ID3D12Resou
 		DisableDirectCopy();
 
 	bytesPerFrame += lane.bytes;
-	REX::INFO("[FG-GPU1] lane[{}] '{}' {}x{} format={} pitch={} bytes={} ({:.1f} MB/frame total) timing={}{}{}",
+	REX::INFO("[FG-GPU1] lane[{}] '{}' {}x{} format={} pitch={} bytes={} ({:.1f} MB/frame total) timing={}{}{}{}",
 		lanes.size(), lane.name, lane.desc.Width, lane.desc.Height, static_cast<int>(lane.desc.Format),
 		lane.footprint.Footprint.RowPitch, lane.bytes, static_cast<double>(bytesPerFrame) / (1024.0 * 1024.0),
 		TimingName(a_timing), a_createMirror ? "" : " (unpacked into the back buffer)",
-		lane.peerMapped ? " (direct to the display GPU's VRAM)" : "");
+		lane.peerMapped ? " (direct to the display GPU's VRAM)" : "",
+		a_variableExtent ? " (at most; each frame copies its render size)" : "");
 
 	lanes.push_back(std::move(lane));
 	return static_cast<int>(lanes.size() - 1);
@@ -1248,8 +1310,20 @@ const char* CrossAdapterBridge::DirectRouteName() const noexcept
 	}
 }
 
-void CrossAdapterBridge::ReleaseDirectLanes(bool a_leaveBlocksToWindows) noexcept
+void CrossAdapterBridge::ReleaseDirectLanes(bool a_leak) noexcept
 {
+	if (a_leak) {
+		// A GPU may still use them: nothing is released, A's views included (a view closed under a copy
+		// still writing through it is as unsafe as a block freed under it). Windows frees them with the process.
+		for (auto& lane : lanes) {
+			std::ignore = lane.peerStagingA.detach();
+			std::ignore = lane.peerHeapA.detach();
+			std::ignore = lane.blockB.detach();
+			std::ignore = lane.blockHeapB.detach();
+			std::ignore = lane.landingB.detach();
+			std::ignore = lane.landingHeapB.detach();
+		}
+	}
 	// A's views first: they lock the blocks' pages, and a block freed under them is what hung the PC at exit
 	// with the first build. Then B's side: its own GPU upload heaps (D3D12 route) or landing heaps (Vulkan).
 	for (auto& lane : lanes) {
@@ -1257,11 +1331,6 @@ void CrossAdapterBridge::ReleaseDirectLanes(bool a_leaveBlocksToWindows) noexcep
 		lane.peerHeapA = nullptr;
 	}
 	for (auto& lane : lanes) {
-		if (a_leaveBlocksToWindows) {
-			// B may still be reading them: never released, freed by Windows' process teardown.
-			std::ignore = lane.blockB.detach();
-			std::ignore = lane.blockHeapB.detach();
-		}
 		lane.blockB = nullptr;
 		lane.blockHeapB = nullptr;
 		lane.landingB = nullptr;
@@ -1291,49 +1360,75 @@ bool CrossAdapterBridge::HookProcessExit()
 	return InstallExitHooks();
 }
 
-void CrossAdapterBridge::ReleaseDirectCopyForExit(const char* a_why) noexcept
+void CrossAdapterBridge::OnProcessExit(const char* a_why) noexcept
 {
-	// Second-GPU mode: the display thread finishes what it was given and stops first, so it does not read
-	// a block while it is released below.
-	if (exitCallback)
-		exitCallback();
+	// Once. A second call (another thread ending the process too, or a crash handler while this one runs)
+	// gives the first up to 5 s to finish, then lets the process end.
+	int expected = 0;
+	if (!exitState.compare_exchange_strong(expected, 1)) {
+		for (int i = 0; i < 500 && exitState.load() == 1; ++i)
+			Sleep(10);
+		return;
+	}
+	struct Done
+	{
+		std::atomic<int>& state;
+		~Done() { state.store(2); }
+	} done{ exitState };
+
+	// From here on no thread submits anything to either GPU: the game thread's Present returns at once, and
+	// every bridge call (transfers, unpacks, FSR 4.1's wait for the lanes) is refused.
+	exiting.store(true, std::memory_order_release);
+	active = false;
+	directCopy = false;
+
+	// Second-GPU mode: the worker threads drop the work they have not started and end. The display thread may
+	// be inside FFX's Present (where it does not hold the bridge); if either worker does not end in time,
+	// nothing is released below.
+	const bool workersStopped = !exitCallback || exitCallback();
 
 	// On the render thread (where FO4 quits) the lock is free or already ours; on another thread wait for
-	// the frame being assembled to finish. If that takes over 2 s, leave things alone rather than pull
-	// the heaps out from under it.
+	// the frame being assembled to finish its submissions.
 	std::unique_lock<std::recursive_timed_mutex> lock(frameMutex, std::defer_lock);
-	if (!lock.try_lock_for(std::chrono::seconds(2))) {
-		REX::WARN("[FG-GPU1] direct GPU copy: {}, but the render thread kept the bridge for 2 s; not released", a_why);
+	const bool locked = lock.try_lock_for(std::chrono::seconds(2));
+
+	if (!HasDirectMemory())
+		return;  // nothing that spans the two GPUs: Windows ends the rest with the process
+
+	// Everything the GPUs were given that touches the blocks: the render GPU's lane copies (each signals the
+	// transfer fence), and the display GPU's reads (each signals readFenceB; on the Vulkan route after its
+	// copy out of the block). A GPU that was reset reports its fences complete: checked separately.
+	const char* leave = nullptr;
+	if (gpuLost)
+		leave = "a GPU was lost this session";
+	else if (!workersStopped)
+		leave = "a worker thread did not stop in time";
+	else if (!locked)
+		leave = "another thread kept the bridge for 2 s";
+	else if (transferFenceA && nextLaneValue && FAILED(WaitFence(transferFenceA.get(), nextLaneValue, 2000)))
+		leave = "the render GPU's copies into the display GPU's VRAM had not finished after 2 s";
+	else if (readFenceB && readValue && FAILED(WaitFence(readFenceB.get(), readValue, 2000)))
+		leave = "the display GPU's reads of its VRAM blocks had not finished after 2 s";
+	else if (!CheckDevices())
+		leave = "a GPU was lost";
+
+	if (leave) {
+		// Released by nobody: the singletons are never destroyed, so not at DLL detach either.
+		REX::WARN("[FG-GPU1] direct GPU copy: {}, but {}; nothing released (Windows frees the render GPU's views and the "
+				  "display GPU's VRAM blocks with the process)",
+			a_why, leave);
 		return;
 	}
 
-	bool open = false;
-	for (const auto& lane : lanes)
-		open |= lane.peerHeapA != nullptr || lane.landingHeapB != nullptr || lane.blockHeapB != nullptr;
-	if (!open && !peer.Ready())
-		return;
-	directCopy = false;
-
-	// Everything the GPUs were given: the render GPU's lane copies (each signals the transfer fence), and
-	// the display GPU's reads (each signalled readFenceB; on the Vulkan route after waiting for its copy).
-	bool idle = true;
-	if (transferFenceA && nextLaneValue)
-		idle &= SUCCEEDED(WaitCpu(transferFenceA.get(), nextLaneValue));
-	if (readFenceB && readValue)
-		idle &= SUCCEEDED(WaitCpu(readFenceB.get(), readValue));
-
-	// The render GPU's views first (this ends its lock on the blocks' pages), then the display GPU's side.
-	// If the display GPU may still be reading its GPU upload heaps (D3D12 route), they are left to Windows'
-	// teardown instead of freed under it; the render GPU has let go of them either way.
-	ReleaseDirectLanes(!idle);
-	// The Vulkan side (it waits for its own queue). If the GPUs were not idle its copies may still read
-	// the blocks: those are then left to Windows' teardown, which is safe now that the render GPU has let go.
-	if (idle)
-		peer.Shutdown();
+	// Both GPUs idle: the render GPU's views first (this ends its lock on the blocks' pages), then the display
+	// GPU's side, then the Vulkan side (it waits for its own queue).
+	ReleaseDirectLanes();
+	peer.Shutdown();
 	checkCpu = nullptr;
 	checkUploadA = nullptr;
-	REX::INFO("[FG-GPU1] direct GPU copy: {}; closed the render GPU's views of the display GPU's VRAM, then {}", a_why,
-		idle ? "freed the blocks" : "left the blocks to Windows (the GPUs were still busy after 2 s)");
+	REX::INFO("[FG-GPU1] direct GPU copy: {}; both GPUs idle, closed the render GPU's views of the display GPU's VRAM, "
+			  "then freed the blocks",
+		a_why);
 }
 
 void CrossAdapterBridge::TripDirectCopy(const std::string& a_why)
@@ -1417,6 +1512,11 @@ ID3D12Resource* CrossAdapterBridge::Mirror(int a_lane, UINT a_slot) const noexce
 
 HRESULT CrossAdapterBridge::PrepareFrame(UINT a_slot)
 {
+	// Disabled per-frame device-removed polling: CheckDevices() still runs on errors (Fail) and at exit
+	// (OnProcessExit/Shutdown), avoiding two cross-driver GetDeviceRemovedReason calls on every transfer phase.
+	// if (!CheckDevices())
+	// 	return DXGI_ERROR_DEVICE_REMOVED;
+
 	if (frameStarted) {
 		if (frameSlot == a_slot)
 			return S_OK;
@@ -1461,6 +1561,9 @@ HRESULT CrossAdapterBridge::PrepareFrame(UINT a_slot)
 	frameStarted = true;
 	slotTransfer[a_slot] = frame;
 	slotDirect[a_slot] = frameDirect;
+	// The render size this frame was drawn at: the corner its variable lanes copy, on both GPUs.
+	slotExtentWidth[a_slot] = extentWidth;
+	slotExtentHeight[a_slot] = extentHeight;
 	slotLastLaneValue[a_slot] = 0;
 	return S_OK;
 }
@@ -1494,8 +1597,14 @@ HRESULT CrossAdapterBridge::SubmitLane(Lane& a_lane, size_t a_laneIndex, UINT a_
 	src.SubresourceIndex = 0;
 
 	// Sources are D3D11-shared textures in COMMON; a copy queue promotes them to
-	// COPY_SOURCE implicitly and they decay back when the list completes.
-	listA->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+	// COPY_SOURCE implicitly and they decay back when the list completes. A render-resolution lane sends
+	// only the corner this frame was drawn in (same staging layout, so B reads it the same way).
+	D3D12_BOX box{};
+	const bool corner = LaneBox(a_lane, a_slot, box);
+	listA->CopyTextureRegion(&dst, 0, 0, 0, &src, corner ? &box : nullptr);
+	statBytes += corner ? a_lane.bytes * (static_cast<UINT64>(box.right) * box.bottom) /
+	                          (static_cast<UINT64>(a_lane.desc.Width) * a_lane.desc.Height) :
+	                      a_lane.bytes;
 
 	// Values are allocated in submission order rather than per lane index: the early groups
 	// signal before the Present group, and a shared fence must never go backwards.
@@ -1608,7 +1717,8 @@ HRESULT CrossAdapterBridge::TransferGroup(ID3D12Fence* a_producerFenceA, UINT64 
 	return S_OK;
 }
 
-HRESULT CrossAdapterBridge::Transfer(ID3D12Fence* a_producerFenceA, UINT64 a_producerValue, UINT a_slot)
+HRESULT CrossAdapterBridge::Transfer(ID3D12Fence* a_producerFenceA, UINT64 a_producerValue, UINT a_slot,
+	LARGE_INTEGER a_presentQpc)
 {
 	if (!active)
 		return E_FAIL;
@@ -1658,11 +1768,11 @@ HRESULT CrossAdapterBridge::Transfer(ID3D12Fence* a_producerFenceA, UINT64 a_pro
 		return hr;
 	}
 
-	if ((statFrames & 63) == 0)
+	if ((statFrames & 511) == 0)
 		CalibrateTimers();
 
 	frameStarted = false;
-	slotPresentQpc[a_slot] = submitStart;
+	slotPresentQpc[a_slot] = a_presentQpc.QuadPart ? a_presentQpc : submitStart;
 	if (frameDirect)
 		++statDirectFrames;
 
@@ -1725,25 +1835,52 @@ namespace
 	}
 }
 
+bool CrossAdapterBridge::LaneBox(const Lane& a_lane, UINT a_slot, D3D12_BOX& a_box) const noexcept
+{
+	if (!a_lane.variableExtent || a_slot >= kSlots)
+		return false;
+	const UINT width = static_cast<UINT>(a_lane.desc.Width);
+	const UINT height = a_lane.desc.Height;
+	const UINT cornerWidth = slotExtentWidth[a_slot];
+	const UINT cornerHeight = slotExtentHeight[a_slot];
+	if (!cornerWidth || !cornerHeight || (cornerWidth >= width && cornerHeight >= height))
+		return false;
+	a_box = { 0, 0, 0, (std::min)(cornerWidth, width), (std::min)(cornerHeight, height), 1 };
+	return true;
+}
+
 bool CrossAdapterBridge::RecordLaneCopy(ID3D12GraphicsCommandList* a_list, Lane& a_lane, UINT a_slot,
 	ID3D12Resource* a_dest, D3D12_RESOURCE_STATES a_destState, ID3D12Resource* a_source)
 {
-	const D3D12_RESOURCE_DESC destDesc = a_dest->GetDesc();
-	D3D12_PLACED_SUBRESOURCE_FOOTPRINT destFootprint{};
-	deviceB->GetCopyableFootprints(&destDesc, 0, 1, 0, &destFootprint, nullptr, nullptr, nullptr);
-	if (destDesc.Width != a_lane.desc.Width || destDesc.Height != a_lane.desc.Height ||
-		destFootprint.Footprint.RowPitch != a_lane.footprint.Footprint.RowPitch ||
-		CopyFamily(destDesc.Format) != CopyFamily(a_lane.desc.Format)) {
-		// e.g. an HDR add-on changed the swap chain to R10G10B10A2 (same pitch, so only the format
-		// check catches it) or a 64-bit format. SecondaryUpscale converts those; this copy would
-		// only reinterpret the bits.
-		if (!a_lane.mismatchLogged) {
-			REX::ERROR("[FG-GPU1] lane '{}' is {}x{} format {} but its destination is {}x{} format {}; skipping the copy",
-				a_lane.name, a_lane.desc.Width, a_lane.desc.Height, static_cast<int>(a_lane.desc.Format), destDesc.Width,
-				destDesc.Height, static_cast<int>(destDesc.Format));
-			a_lane.mismatchLogged = true;
+	// Mirrors were created from a_lane.desc in AddLane (already footprint-verified), and non-mirror
+	// destinations (swap-chain back buffers) keep the same resource/format across frames: avoid calling
+	// GetDesc + GetCopyableFootprints on every lane every frame.
+	DXGI_FORMAT destFormat = a_lane.desc.Format;
+	if (a_dest == a_lane.mirrorB[a_slot].get()) {
+		destFormat = a_lane.desc.Format;
+	} else if (a_dest == a_lane.verifiedDest[a_slot]) {
+		destFormat = a_lane.verifiedDestFormat[a_slot];
+	} else {
+		const D3D12_RESOURCE_DESC destDesc = a_dest->GetDesc();
+		D3D12_PLACED_SUBRESOURCE_FOOTPRINT destFootprint{};
+		deviceB->GetCopyableFootprints(&destDesc, 0, 1, 0, &destFootprint, nullptr, nullptr, nullptr);
+		if (destDesc.Width != a_lane.desc.Width || destDesc.Height != a_lane.desc.Height ||
+			destFootprint.Footprint.RowPitch != a_lane.footprint.Footprint.RowPitch ||
+			CopyFamily(destDesc.Format) != CopyFamily(a_lane.desc.Format)) {
+			// e.g. an HDR add-on changed the swap chain to R10G10B10A2 (same pitch, so only the format
+			// check catches it) or a 64-bit format. SecondaryUpscale converts those; this copy would
+			// only reinterpret the bits.
+			if (!a_lane.mismatchLogged) {
+				REX::ERROR("[FG-GPU1] lane '{}' is {}x{} format {} but its destination is {}x{} format {}; skipping the copy",
+					a_lane.name, a_lane.desc.Width, a_lane.desc.Height, static_cast<int>(a_lane.desc.Format), destDesc.Width,
+					destDesc.Height, static_cast<int>(destDesc.Format));
+				a_lane.mismatchLogged = true;
+			}
+			return false;
 		}
-		return false;
+		a_lane.verifiedDest[a_slot] = a_dest;
+		a_lane.verifiedDestFormat[a_slot] = destDesc.Format;
+		destFormat = destDesc.Format;
 	}
 
 	// COMMON (== PRESENT) <-> COPY_DEST is also legal on a copy list.
@@ -1762,9 +1899,12 @@ bool CrossAdapterBridge::RecordLaneCopy(ID3D12GraphicsCommandList* a_list, Lane&
 	src.PlacedFootprint.Offset = a_lane.slotStride * a_slot;
 	// Same width/height; a typeless/UNORM/SRGB difference between the back buffer and the
 	// D3D11 texture is allowed by CopyTextureRegion as long as the formats are copy-compatible.
-	src.PlacedFootprint.Footprint.Format = destDesc.Format;
+	src.PlacedFootprint.Footprint.Format = destFormat;
 
-	a_list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+	// A render-resolution lane: only the corner the render GPU sent for this frame.
+	D3D12_BOX box{};
+	const bool corner = LaneBox(a_lane, a_slot, box);
+	a_list->CopyTextureRegion(&dst, 0, 0, 0, &src, corner ? &box : nullptr);
 
 	barrier = Transition(a_dest, D3D12_RESOURCE_STATE_COPY_DEST, a_destState);
 	a_list->ResourceBarrier(1, &barrier);
@@ -1870,6 +2010,9 @@ HRESULT CrossAdapterBridge::UnpackGroup(UINT a_slot, UINT64 a_frame, LaneTiming 
 
 HRESULT CrossAdapterBridge::BeginUnpack(UINT a_slot, UINT64 a_frame)
 {
+	// Disabled per-frame device-removed polling (kept in Fail, OnProcessExit and Shutdown).
+	// if (!CheckDevices())
+	// 	return DXGI_ERROR_DEVICE_REMOVED;
 	const UINT64 frame = a_frame;
 	if (unpackStarted) {
 		if (unpackFrame == frame)
@@ -2397,12 +2540,14 @@ HRESULT CrossAdapterBridge::GateD3D11(UINT a_nextSlot)
 {
 	if (!active || a_nextSlot >= kSlots || !slotTransfer[a_nextSlot])
 		return S_OK;
-	++statGateCalls;
-	// Still copying when the wait is queued. The D3D11 GPU timeline is usually behind the CPU,
-	// so this does not prove a stall, but if it is high the 3090 is waiting on PCIe.
-	if (copyDoneFenceA->GetCompletedValue() < slotTransfer[a_nextSlot])
-		++statGatePending;
-	const HRESULT hr = context11->Wait(copyDoneFence11.get(), slotTransfer[a_nextSlot]);
+	statGateCalls.fetch_add(1, std::memory_order_relaxed);
+	// If the render GPU's copy of a_nextSlot has already retired on hardware, skip the WDDM fence
+	// wait on D3D11 (avoids syncing NVIDIA's threaded D3D11 driver on every frame when idle).
+	const UINT64 target = slotTransfer[a_nextSlot];
+	if (copyDoneFenceA->GetCompletedValue() >= target)
+		return S_OK;
+	statGatePending.fetch_add(1, std::memory_order_relaxed);
+	const HRESULT hr = context11->Wait(copyDoneFence11.get(), target);
 	if (FAILED(hr))
 		Fail("D3D11 Wait on the copy-done fence", hr);
 	return hr;
@@ -2533,7 +2678,8 @@ void CrossAdapterBridge::LogStats()
 	const std::lock_guard statsLock(statsMutex);
 
 	const double fps = static_cast<double>(statFrames) * 1000.0 / elapsedMs;
-	const double mbPerFrame = static_cast<double>(bytesPerFrame) / (1024.0 * 1024.0);
+	// What was copied: the render-resolution lanes only at each frame's render size.
+	const double mbPerFrame = static_cast<double>(statBytes) / static_cast<double>(statFrames) / (1024.0 * 1024.0);
 	if (statCopyA.count) {
 		const double avgCopy = statCopyA.Mean();
 		REX::INFO("[FG-GPU1] {:.1f} game fps | {:.1f} MB/frame = {:.2f} GB/s | copy on render GPU avg {:.2f} ms max {:.2f} ms "
@@ -2568,10 +2714,12 @@ void CrossAdapterBridge::LogStats()
 
 	// Back-pressure on the render thread: while it sits here, the 3090 gets no new work. With the display thread
 	// the display thread sits there instead, and the game thread's own wait is on the "display thread" line.
+	const UINT64 gatePending = statGatePending.exchange(0, std::memory_order_relaxed);
+	const UINT64 gateCalls = statGateCalls.exchange(0, std::memory_order_relaxed);
 	REX::INFO("[FG-GPU1] {} blocked: FFX Present avg {:.2f} ms max {:.2f} ms | latency wait avg {:.2f} ms "
 			  "max {:.2f} ms | D3D11 gate pending {}/{}",
-		displayThread ? "display thread" : "render thread", statPresentBlock.Mean(), statPresentBlock.max,
-		statLatencyWait.Mean(), statLatencyWait.max, statGatePending, statGateCalls);
+		displayThread.load(std::memory_order_relaxed) ? "display thread" : "render thread", statPresentBlock.Mean(),
+		statPresentBlock.max, statLatencyWait.Mean(), statLatencyWait.max, gatePending, gateCalls);
 
 	// bDirectGPUCopy: how many frames went straight into the display GPU's VRAM, and the guard's count.
 	if (directCopyTripped) {
@@ -2589,6 +2737,7 @@ void CrossAdapterBridge::LogStats()
 	}
 
 	statFrames = 0;
+	statBytes = 0;
 	statPeerCopy = {};
 	statDirectFrames = 0;
 	statDirectChecks = 0;
@@ -2609,33 +2758,41 @@ void CrossAdapterBridge::LogStats()
 	statCpuSubmitMs = 0.0;
 	statMaxLag = 0;
 	statCpuWaits = 0;
-	statGatePending = 0;
-	statGateCalls = 0;
 	statLastLog = now;
 }
 
 void CrossAdapterBridge::Shutdown() noexcept
 {
+	bool idle = !gpuLost;
 	if (fenceEvent) {
+		if (copyQueueA && transferFenceA && nextLaneValue)
+			idle &= SUCCEEDED(WaitFence(transferFenceA.get(), nextLaneValue, 2000));
 		if (copyQueueA && copyDoneFenceA && transferValue)
-			WaitCpu(copyDoneFenceA.get(), transferValue);
+			idle &= SUCCEEDED(WaitFence(copyDoneFenceA.get(), transferValue, 2000));
 		// A read started at a hook whose Present never came: signal it, or the wait below times out.
 		if (unpackStarted && copyQueueB && unpackFenceB)
 			copyQueueB->Signal(unpackFenceB.get(), unpackFrame);
 		const UINT64 lastUnpack = *std::max_element(slotUnpack.begin(), slotUnpack.end());
 		if (copyQueueB && unpackFenceB && lastUnpack)
-			WaitCpu(unpackFenceB.get(), lastUnpack);
+			idle &= SUCCEEDED(WaitFence(unpackFenceB.get(), lastUnpack, 2000));
+		if (readFenceB && readValue)
+			idle &= SUCCEEDED(WaitFence(readFenceB.get(), readValue, 2000));
 		if (displayDoneFenceB && displayDoneValue)
-			WaitCpu(displayDoneFenceB.get(), displayDoneValue);
+			idle &= SUCCEEDED(WaitFence(displayDoneFenceB.get(), displayDoneValue, 2000));
+		idle &= CheckDevices();
 	}
 	active = false;
 	asyncUnpack = true;
 	ResetUpsampler();
-	// The render GPU's heaps on the display GPU's VRAM blocks go first, then the blocks: the lanes' own
-	// GPU upload heaps (D3D12 route), or the Vulkan side that owns them.
-	ReleaseDirectLanes();
+	// The render GPU's heaps on the display GPU's VRAM blocks go first, then the blocks: the lanes' own GPU
+	// upload heaps (D3D12 route), or the Vulkan side that owns them. Not while a GPU may still use them.
+	if (!idle && HasDirectMemory())
+		REX::WARN("[FG-GPU1] direct GPU copy: the bridge shuts down while the GPUs are not idle (or one was lost); its "
+				  "VRAM blocks and the render GPU's views of them are left to Windows");
+	ReleaseDirectLanes(!idle);
 	lanes.clear();
-	peer.Shutdown();
+	if (idle)
+		peer.Shutdown();
 	directCopy = false;
 	directRoute = DirectRoute::kNone;
 	directCopyTripped = false;
@@ -2649,6 +2806,10 @@ void CrossAdapterBridge::Shutdown() noexcept
 	slotLaneFrame = {};
 	slotLaneValue = {};
 	slotDirect = {};
+	extentWidth = 0;
+	extentHeight = 0;
+	slotExtentWidth = {};
+	slotExtentHeight = {};
 	slotLastLaneValue = {};
 	slotPresentQpc = {};
 	frameStarted = false;

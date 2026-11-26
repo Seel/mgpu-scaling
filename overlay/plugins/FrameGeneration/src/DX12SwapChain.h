@@ -75,6 +75,7 @@ public:
 	void FrameEnd(ID3D11Device* a_device, ID3D11DeviceContext* a_context);  // top of Present
 	void NextFrameStart(ID3D11DeviceContext* a_context);                     // last thing before Present returns
 	void Collect(ID3D11DeviceContext* a_context);
+	void DiscardOpen(ID3D11DeviceContext* a_context);
 	// "idle between frames ..." for the 10 s line; empty when nothing was measured.
 	std::string TakeSummary();
 
@@ -107,8 +108,10 @@ class DX12SwapChain
 public:
 	static DX12SwapChain* GetSingleton()
 	{
-		static DX12SwapChain singleton;
-		return &singleton;
+		// Never destroyed: at DLL_PROCESS_DETACH of an ending process the GPU drivers are already gone, and a
+		// destructor would release D3D12 objects into them (CrossAdapterBridge::OnProcessExit).
+		static DX12SwapChain* singleton = new DX12SwapChain();
+		return singleton;
 	}
 
 	winrt::com_ptr<ID3D12Device> d3d12Device;
@@ -164,7 +167,9 @@ public:
 	LARGE_INTEGER statPresentStart{};
 	RenderGpuTimer renderGpuTimer;
 
-	// Second-GPU mode (DisplayThread.h): the display GPU's half of each frame and FFX's Present.
+	// Second-GPU mode (DisplayThread.h): the render GPU's cross-adapter copies (TransferThread) and
+	// the display GPU's half of each frame + FFX's Present (DisplayThread).
+	TransferThread transferThread;
 	DisplayThread displayThread;
 	bool displayThreadChecked = false;  // the setting was looked at (once, after setup)
 
@@ -212,7 +217,8 @@ public:
 	// (inline) or the display thread. Never touches D3D11 in second-GPU mode. Returns whether frame
 	// generation ran for the frame.
 	bool PresentDisplaySide(const FramePacket& a_packet);
-	// The display thread's work items (DisplayThread::Run).
+	// The worker threads' work items (TransferThread::Run, DisplayThread::Run).
+	void RunTransferWork(TransferThread::Work& a_work);
 	void RunDisplayWork(DisplayThread::Work& a_work);
 	HRESULT GetDevice(_In_ REFIID riid, _COM_Outptr_ void** ppDevice);
 

@@ -183,8 +183,9 @@ void Upscaling::LoadSettings()
 	settings.extraFrameInFlight = ini.GetBoolValue(section, "bExtraFrameInFlight", false);
 	settings.directGpuCopy = ini.GetBoolValue(section, "bDirectGPUCopy", false);
 	settings.directGpuCopyRoute = std::clamp(static_cast<int>(ini.GetLongValue(section, "iDirectGPUCopyRoute", 0)), 0, 1);
-	// Hidden test switch: only in a hand-edited MGPUScaling.ini, for pacing A/B runs (plans/DISPLAY-THREAD.md).
+	// Hidden test switches: only in a hand-edited MGPUScaling.ini.
 	settings.displayThread = ini.GetBoolValue(section, "bDisplayThread", true);
+	settings.measureUITiles = ini.GetBoolValue(section, "bMeasureUITiles", false);
 
 	static bool loggedOnce = false;
 	if (!loggedOnce) {
@@ -223,8 +224,10 @@ void Upscaling::LoadSettings()
 
 void Upscaling::ReloadSettingsIfNeeded()
 {
-	static int frameCounter = 0;
-	if (++frameCounter % 60 != 0) return;
+	// File-change polling runs off the game thread (SystemCheck's background thread) and MCM triggers a
+	// reload on PauseMenu close: avoid opening and parsing two INI files on the game thread every 60 frames.
+	if (!settingsReloadRequested.exchange(false, std::memory_order_relaxed))
+		return;
 	LoadSettings();
 }
 
@@ -252,6 +255,8 @@ void Upscaling::CreateFrameGenerationResources()
 
 	D3D11_TEXTURE2D_DESC mainDesc{};
 	reinterpret_cast<ID3D11Texture2D*>(main.texture)->GetDesc(&mainDesc);
+	mainWidth = mainDesc.Width;
+	mainHeight = mainDesc.Height;
 
 	// FG-GPU1 FSR 4.1 upscaling on the second GPU: the UI-free, depth and motion-vector lanes carry
 	// only the render-resolution corner of the game's full-size targets, where Upscaling.dll has the
@@ -338,18 +343,20 @@ void Upscaling::CreateFrameGenerationResources()
 		motionVectorBufferShared[index]->CreateRTV(rtvDesc);
 		motionVectorBufferShared[index]->CreateUAV(uavDesc);
 
-		// UIColorAndAlpha buffer — R8G8B8A8_UNORM for premultiplied alpha UI extraction
-		texDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-		srvDesc.Format = texDesc.Format;
-		rtvDesc.Format = texDesc.Format;
-		uavDesc.Format = texDesc.Format;
-		texDesc.Width = mainDesc.Width;
-		texDesc.Height = mainDesc.Height;
+		// UIColorAndAlpha buffer — DLSS-G only (skip 4K allocation + per-frame clear in FSR3/XeSS modes)
+		if (activeFrameGenType == FrameGenType::kDLSSG) {
+			texDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+			srvDesc.Format = texDesc.Format;
+			rtvDesc.Format = texDesc.Format;
+			uavDesc.Format = texDesc.Format;
+			texDesc.Width = mainDesc.Width;
+			texDesc.Height = mainDesc.Height;
 
-		UIColorAlphaShared[index] = new Texture2D(texDesc);
-		UIColorAlphaShared[index]->CreateSRV(srvDesc);
-		UIColorAlphaShared[index]->CreateRTV(rtvDesc);
-		UIColorAlphaShared[index]->CreateUAV(uavDesc);
+			UIColorAlphaShared[index] = new Texture2D(texDesc);
+			UIColorAlphaShared[index]->CreateSRV(srvDesc);
+			UIColorAlphaShared[index]->CreateRTV(rtvDesc);
+			UIColorAlphaShared[index]->CreateUAV(uavDesc);
+		}
 
 		{
 			IDXGIResource1* dxgiResource = nullptr;
@@ -411,7 +418,7 @@ void Upscaling::CreateFrameGenerationResources()
 			}
 		}
 
-		{
+		if (UIColorAlphaShared[index]) {
 			IDXGIResource1* dxgiResource = nullptr;
 			DX::ThrowIfFailed(UIColorAlphaShared[index]->resource->QueryInterface(IID_PPV_ARGS(&dxgiResource)));
 
@@ -429,6 +436,7 @@ void Upscaling::CreateFrameGenerationResources()
 
 				CloseHandle(sharedHandle);
 			}
+			dxgiResource->Release();
 		}
 	}
 
@@ -438,12 +446,14 @@ void Upscaling::CreateFrameGenerationResources()
 	if (dx12SwapChain->secondaryGPU && dx12SwapChain->swapChain) {
 		auto bridge = CrossAdapterBridge::GetSingleton();
 		const UINT slots = bridge->SlotCount();
-		const auto transport = [bridge, slots](const char* a_name, winrt::com_ptr<ID3D12Resource> (&a_resources)[kMaxFrameSlots],
-			CrossAdapterBridge::LaneTiming a_timing) {
+		// FSR 4.1 on the second GPU: each frame sends only the corner it was rendered in (LatchLaneExtent).
+		const bool variableExtent = secondaryUpscaleLanes;
+		const auto transport = [bridge, slots, variableExtent](const char* a_name,
+								   winrt::com_ptr<ID3D12Resource> (&a_resources)[kMaxFrameSlots], CrossAdapterBridge::LaneTiming a_timing) {
 			std::array<ID3D12Resource*, CrossAdapterBridge::kSlots> sources{};
 			for (UINT slot = 0; slot < slots; ++slot)
 				sources[slot] = a_resources[slot].get();
-			const int lane = bridge->AddLane(a_name, sources, true, a_timing);
+			const int lane = bridge->AddLane(a_name, sources, true, a_timing, variableExtent);
 			if (lane < 0) {
 				REX::CRITICAL("[FG-GPU1] cannot transport '{}'; frame generation will read stale data", a_name);
 				return lane;
@@ -453,8 +463,9 @@ void Upscaling::CreateFrameGenerationResources()
 			return lane;
 		};
 		// Registered in the order the data becomes final: the display GPU starts reading the
-		// world-pass lanes while the 3090 is still finishing the frame. Depth first: in
-		// iHalfResDepthMV = 1 the display GPU rebuilds it while the other lanes still cross.
+		// early lanes while the 3090 is still finishing the frame. Keeping depth and motion vectors
+		// on kWorld (PostAlpha) starts their PCIe copy ~1–2 ms ahead of PostDisplay's scene lane so
+		// the display GPU unpacks them before FSR 4.1 waits on the scene (plans/EARLY-TRANSFER-TIMING.md).
 		depthLane = transport(halfResMode ? "depth (half res)" : secondaryUpscaleLanes ? "depth (render res)" : "depth",
 			depthBufferShared12, CrossAdapterBridge::LaneTiming::kWorld);
 		if (halfResMode == 1 && depthLane >= 0) {
@@ -499,9 +510,39 @@ void Upscaling::CreateFrameGenerationResources()
 
 	copyDepthToSharedBufferCS = (ID3D11ComputeShader*)CompileShader(MGPU_SHADER(L"CopyDepthToSharedBufferCS.hlsl"), "cs_5_0");
 	generateSharedBuffersCS = (ID3D11ComputeShader*)CompileShader(MGPU_SHADER(L"GenerateSharedBuffersCS.hlsl"), "cs_5_0");
-	generateUIBufferCS = (ID3D11ComputeShader*)CompileShader(MGPU_SHADER(L"GenerateUIBufferCS.hlsl"), "cs_5_0");
+	if (activeFrameGenType == FrameGenType::kDLSSG)
+		generateUIBufferCS = (ID3D11ComputeShader*)CompileShader(MGPU_SHADER(L"GenerateUIBufferCS.hlsl"), "cs_5_0");
 
-	REX::INFO("[FG] Frame generation resources created (HUDLess + Depth + MVec + UIColorAlpha)");
+	REX::INFO("[FG] Frame generation resources created (HUDLess + Depth + MVec{})",
+		activeFrameGenType == FrameGenType::kDLSSG ? " + UIColorAlpha" : "");
+}
+
+void Upscaling::LatchLaneExtent()
+{
+	if (extentLatched)
+		return;
+	extentLatched = true;
+	extentWidth = laneWidth;
+	extentHeight = laneHeight;
+	if (!secondaryUpscaleLanes)
+		return;
+
+	// The size the upscaler reported for this frame at its start (UpdateUpscaling, before any hook). A native
+	// frame (menus, loading) keeps the last upscaled size: its lanes are not read, so the smaller the better.
+	const auto& frame = externalFrame;
+	if (frame.valid && frame.active && frame.width && frame.height && frame.width <= laneWidth &&
+		frame.height <= laneHeight) {
+		if (lastExtentWidth && (frame.width != lastExtentWidth || frame.height != lastExtentHeight))
+			REX::INFO("[FSR4] render size {}x{} -> {}x{} (quality mode changed in game); the lanes carry that corner of "
+					  "their {}x{}",
+				lastExtentWidth, lastExtentHeight, frame.width, frame.height, laneWidth, laneHeight);
+		lastExtentWidth = frame.width;
+		lastExtentHeight = frame.height;
+	}
+	if (lastExtentWidth && lastExtentHeight) {
+		extentWidth = lastExtentWidth;
+		extentHeight = lastExtentHeight;
+	}
 }
 
 void Upscaling::SetupHalfResDepthMV(UINT a_width, UINT a_height)
@@ -571,6 +612,18 @@ void Upscaling::PreAlpha()
 	auto& colorMain = rendererData->renderTargets[(uint)RenderTarget::kMain];
 	auto& colorPostAlpha = rendererData->renderTargets[(uint)RenderTarget::kMainTemp];
 
+	// When FSR 4.1 on the second GPU is active for this frame, PostAlpha's shader only reads the top-left
+	// extentWidth x extentHeight corner of colorMain: copy just that corner instead of the full 4K RGBA16F texture.
+	if (setupBuffers && secondaryUpscaleLanes && externalFrame.valid && externalFrame.active) {
+		LatchLaneExtent();
+		if (extentWidth && extentHeight && (extentWidth < mainWidth || extentHeight < mainHeight) &&
+			extentWidth <= mainWidth && extentHeight <= mainHeight) {
+			const D3D11_BOX box{ 0, 0, 0, extentWidth, extentHeight, 1 };
+			context->CopySubresourceRegion(reinterpret_cast<ID3D11Texture2D*>(colorMain.texture), 0, 0, 0, 0,
+				reinterpret_cast<ID3D11Texture2D*>(colorPostAlpha.texture), 0, &box);
+			return;
+		}
+	}
 	context->CopyResource(reinterpret_cast<ID3D11Texture2D*>(colorMain.texture), reinterpret_cast<ID3D11Texture2D*>(colorPostAlpha.texture));
 }
 
@@ -586,6 +639,7 @@ void Upscaling::PostAlpha()
 
 	auto context = reinterpret_cast<ID3D11DeviceContext*>(rendererData->context);
 	auto dx12SwapChain = DX12SwapChain::GetSingleton();
+	LatchLaneExtent();
 
 	context->OMSetRenderTargets(0, nullptr, nullptr);
 
@@ -599,8 +653,8 @@ void Upscaling::PostAlpha()
 		{
 			// iHalfResDepthMV: one thread per 2x2 block, same inputs and outputs. FSR 4.1 on the
 			// second GPU: only the render-resolution corner the scene was drawn in.
-			const UINT width = secondaryUpscaleLanes ? laneWidth : dx12SwapChain->swapChainDesc.Width;
-			const UINT height = secondaryUpscaleLanes ? laneHeight : dx12SwapChain->swapChainDesc.Height;
+			const UINT width = secondaryUpscaleLanes ? extentWidth : dx12SwapChain->swapChainDesc.Width;
+			const UINT height = secondaryUpscaleLanes ? extentHeight : dx12SwapChain->swapChainDesc.Height;
 			const UINT threadsX = halfResMode ? (width + 1) / 2 : width;
 			const UINT threadsY = halfResMode ? (height + 1) / 2 : height;
 			uint32_t dispatchX = (threadsX + 7) / 8;
@@ -652,16 +706,22 @@ void Upscaling::ZeroHudMotionVectors(ID3D11DeviceContext* a_context)
 		return;
 
 	const auto& sc = dx12SwapChain->swapChainDesc;
-	D3D11_TEXTURE2D_DESC mvDesc{};
-	shared->resource->GetDesc(&mvDesc);
-	if (!sc.Width || !sc.Height || !mvDesc.Width || !mvDesc.Height)
+	if (!mvFreezeDescCached) {
+		D3D11_TEXTURE2D_DESC mvDesc{};
+		shared->resource->GetDesc(&mvDesc);
+		mvFreezeFormat = mvDesc.Format;
+		mvFreezeTexWidth = mvDesc.Width;
+		mvFreezeTexHeight = mvDesc.Height;
+		mvFreezeDescCached = true;
+	}
+	if (!sc.Width || !sc.Height || !mvFreezeTexWidth || !mvFreezeTexHeight)
 		return;
 
-	if (mvDesc.Format != DXGI_FORMAT_R16G16_FLOAT) {
+	if (mvFreezeFormat != DXGI_FORMAT_R16G16_FLOAT) {
 		if (!mvFreezeLogged) {
 			mvFreezeLogged = true;
 			REX::WARN("[FG-GPU1] HUD motion-vector freeze: the motion-vector lane is format {}, not R16G16_FLOAT; nothing is zeroed",
-				static_cast<int>(mvDesc.Format));
+				static_cast<int>(mvFreezeFormat));
 		}
 		return;
 	}
@@ -677,7 +737,7 @@ void Upscaling::ZeroHudMotionVectors(ID3D11DeviceContext* a_context)
 		zeroDesc.Height = kHudFreezeZeroHeight;
 		zeroDesc.MipLevels = 1;
 		zeroDesc.ArraySize = 1;
-		zeroDesc.Format = mvDesc.Format;
+		zeroDesc.Format = mvFreezeFormat;
 		zeroDesc.SampleDesc.Count = 1;
 		zeroDesc.Usage = D3D11_USAGE_DEFAULT;
 
@@ -697,43 +757,64 @@ void Upscaling::ZeroHudMotionVectors(ID3D11DeviceContext* a_context)
 	}
 
 	// The lane holds the render-resolution image, so a display pixel maps by the lane's own scale
-	// (4K -> 2560x1440 is 2/3, which turns 63,2051 602x17 into 42,1367 402x12).
-	const float sx = static_cast<float>(mvDesc.Width) / static_cast<float>(sc.Width);
-	const float sy = static_cast<float>(mvDesc.Height) / static_cast<float>(sc.Height);
+	// (4K -> 2560x1440 is 2/3, which turns 63,2051 602x17 into 42,1367 402x12). FSR 4.1 on the second GPU:
+	// by the corner this frame fills, which follows the quality mode.
+	LatchLaneExtent();
+	const UINT imageWidth = secondaryUpscaleLanes ? extentWidth : mvFreezeTexWidth;
+	const UINT imageHeight = secondaryUpscaleLanes ? extentHeight : mvFreezeTexHeight;
 
-	for (size_t i = 0; i < ARRAYSIZE(kHudFreezeRects); ++i) {
-		const auto& r = kHudFreezeRects[i];
+	if (imageWidth != mvFreezeCachedImageW || imageHeight != mvFreezeCachedImageH ||
+		sc.Width != mvFreezeCachedScreenW || sc.Height != mvFreezeCachedScreenH) {
+		mvFreezeCachedImageW = imageWidth;
+		mvFreezeCachedImageH = imageHeight;
+		mvFreezeCachedScreenW = sc.Width;
+		mvFreezeCachedScreenH = sc.Height;
 
-		// Outward rounding so the whole rectangle is covered, then the margin for the AA edge.
-		int x0 = static_cast<int>(std::floor(r.x * sx)) - kHudFreezeMargin;
-		int y0 = static_cast<int>(std::floor(r.y * sy)) - kHudFreezeMargin;
-		int x1 = static_cast<int>(std::ceil((r.x + r.w) * sx)) + kHudFreezeMargin;
-		int y1 = static_cast<int>(std::ceil((r.y + r.h) * sy)) + kHudFreezeMargin;
+		const float sx = static_cast<float>(imageWidth) / static_cast<float>(sc.Width);
+		const float sy = static_cast<float>(imageHeight) / static_cast<float>(sc.Height);
+		static_assert(ARRAYSIZE(kHudFreezeRects) == ARRAYSIZE(mvFreezeCopies));
+		for (size_t i = 0; i < ARRAYSIZE(kHudFreezeRects); ++i) {
+			mvFreezeCopies[i].valid = false;
+			const auto& r = kHudFreezeRects[i];
 
-		x0 = (std::max)(0, x0);
-		y0 = (std::max)(0, y0);
-		x1 = (std::min)(x1, static_cast<int>(mvDesc.Width));
-		y1 = (std::min)(y1, static_cast<int>(mvDesc.Height));
+			// Outward rounding so the whole rectangle is covered, then the margin for the AA edge.
+			int x0 = static_cast<int>(std::floor(r.x * sx)) - kHudFreezeMargin;
+			int y0 = static_cast<int>(std::floor(r.y * sy)) - kHudFreezeMargin;
+			int x1 = static_cast<int>(std::ceil((r.x + r.w) * sx)) + kHudFreezeMargin;
+			int y1 = static_cast<int>(std::ceil((r.y + r.h) * sy)) + kHudFreezeMargin;
 
-		const UINT w = x1 > x0 ? static_cast<UINT>(x1 - x0) : 0;
-		const UINT h = y1 > y0 ? static_cast<UINT>(y1 - y0) : 0;
-		if (!w || !h)
-			continue;
-		if (w > kHudFreezeZeroWidth || h > kHudFreezeZeroHeight) {
-			REX::WARN("[FG-GPU1] HUD motion-vector freeze: rect {} is {}x{} lane texels, larger than the zero texture; skipped", i, w, h);
-			continue;
+			x0 = (std::max)(0, x0);
+			y0 = (std::max)(0, y0);
+			x1 = (std::min)(x1, static_cast<int>(imageWidth));
+			y1 = (std::min)(y1, static_cast<int>(imageHeight));
+
+			const UINT w = x1 > x0 ? static_cast<UINT>(x1 - x0) : 0;
+			const UINT h = y1 > y0 ? static_cast<UINT>(y1 - y0) : 0;
+			if (!w || !h)
+				continue;
+			if (w > kHudFreezeZeroWidth || h > kHudFreezeZeroHeight) {
+				REX::WARN("[FG-GPU1] HUD motion-vector freeze: rect {} is {}x{} lane texels, larger than the zero texture; skipped", i, w, h);
+				continue;
+			}
+
+			mvFreezeCopies[i].dstX = static_cast<UINT>(x0);
+			mvFreezeCopies[i].dstY = static_cast<UINT>(y0);
+			mvFreezeCopies[i].srcBox = D3D11_BOX{ 0, 0, 0, w, h, 1 };
+			mvFreezeCopies[i].valid = true;
+
+			if (!mvFreezeLogged)
+				REX::INFO("[FG-GPU1] HUD motion-vector freeze: rect {} display ({}, {}) {}x{} -> lane ({}, {}) {}x{} of {}x{}",
+					i, r.x, r.y, r.w, r.h, x0, y0, w, h, imageWidth, imageHeight);
 		}
-
-		const D3D11_BOX srcBox{ 0, 0, 0, w, h, 1 };
-		a_context->CopySubresourceRegion(shared->resource.get(), 0, static_cast<UINT>(x0), static_cast<UINT>(y0), 0,
-			mvFreezeZeroTexture.get(), 0, &srcBox);
-
-		if (!mvFreezeLogged)
-			REX::INFO("[FG-GPU1] HUD motion-vector freeze: rect {} display ({}, {}) {}x{} -> lane ({}, {}) {}x{} of {}x{}",
-				i, r.x, r.y, r.w, r.h, x0, y0, w, h, mvDesc.Width, mvDesc.Height);
+		mvFreezeLogged = true;
 	}
 
-	mvFreezeLogged = true;
+	for (const auto& copy : mvFreezeCopies) {
+		if (!copy.valid)
+			continue;
+		a_context->CopySubresourceRegion(shared->resource.get(), 0, copy.dstX, copy.dstY, 0,
+			mvFreezeZeroTexture.get(), 0, &copy.srcBox);
+	}
 }
 
 void Upscaling::CopyBuffersToSharedResources()
@@ -748,6 +829,7 @@ void Upscaling::CopyBuffersToSharedResources()
 
 	auto context = reinterpret_cast<ID3D11DeviceContext*>(rendererData->context);
 	auto dx12SwapChain = DX12SwapChain::GetSingleton();
+	LatchLaneExtent();
 
 	// FSR's camera FOV (when the hook above did not run this frame).
 	if (dx12SwapChain->swapChainDesc.Height)
@@ -789,7 +871,7 @@ void Upscaling::CopyBuffersToSharedResources()
 
 	if (secondaryUpscaleLanes) {
 		// FSR 4.1 on the second GPU: the render-resolution corner only.
-		const D3D11_BOX box{ 0, 0, 0, laneWidth, laneHeight, 1 };
+		const D3D11_BOX box{ 0, 0, 0, extentWidth, extentHeight, 1 };
 		context->CopySubresourceRegion(motionVectorBufferShared[dx12SwapChain->frameIndex]->resource.get(), 0, 0, 0, 0,
 			reinterpret_cast<ID3D11Texture2D*>(motionVector.texture), 0, &box);
 	} else {
@@ -804,8 +886,8 @@ void Upscaling::CopyBuffersToSharedResources()
 		auto& depth = rendererData->depthStencilTargets[(uint)DepthStencilTarget::kMain];
 
 		{
-			const UINT width = secondaryUpscaleLanes ? laneWidth : dx12SwapChain->swapChainDesc.Width;
-			const UINT height = secondaryUpscaleLanes ? laneHeight : dx12SwapChain->swapChainDesc.Height;
+			const UINT width = secondaryUpscaleLanes ? extentWidth : dx12SwapChain->swapChainDesc.Width;
+			const UINT height = secondaryUpscaleLanes ? extentHeight : dx12SwapChain->swapChainDesc.Height;
 			uint32_t dispatchX = (uint32_t)std::ceil(float(width) / 8.0f);
 			uint32_t dispatchY = (uint32_t)std::ceil(float(height) / 8.0f);
 
@@ -945,7 +1027,7 @@ double Upscaling::GetRefreshRate(HWND a_window)
 	return 60;
 }
 
-void Upscaling::PostDisplay()
+void Upscaling::PostDisplay(float a_preWidthRatio, float a_preHeightRatio)
 {
 	if (!d3d12Interop)
 		return;
@@ -975,32 +1057,65 @@ void Upscaling::PostDisplay()
 		if (frame.captured)
 			return;  // once per frame: the frame buffer now holds the stretch, not the scene
 		frameUpscaled[fi] = false;
-		const bool scaled = frame.valid && frame.active && frame.width == laneWidth && frame.height == laneHeight;
+		LatchLaneExtent();
+		// Rendered for upscaling at a size the lanes hold (the extent is that size then).
+		const bool canBlit = sceneBlitCS && sceneBlitTarget;
+		const bool scaled = frame.valid && frame.active && frame.width == extentWidth && frame.height == extentHeight;
 		if (scaled) {
 			frame.captured = true;
-			const D3D11_BOX box{ 0, 0, 0, laneWidth, laneHeight, 1 };
+			const D3D11_BOX box{ 0, 0, 0, extentWidth, extentHeight, 1 };
 			context->CopySubresourceRegion(HUDLessBufferShared[fi]->resource.get(), 0, 0, 0, 0, swapChainResource.get(), 0, &box);
-			if (sceneBlitCS && sceneBlitTarget) {
-				FillFrameBufferFromScene(context, swapChainResource.get());
-				frameUpscaled[fi] = SecondaryUpscale::GetSingleton()->Ready();
+			frameUpscaled[fi] = canBlit && SecondaryUpscale::GetSingleton()->Ready();
+
+			static bool loggedOnce = false;
+			if (!loggedOnce) {
+				REX::INFO("[FSR4] PostDisplay: scene {}x{} captured for the display GPU, frame buffer filled for the UI (frameIdx={})",
+					extentWidth, extentHeight, fi);
+				loggedOnce = true;
+			}
+
+			// HUDLessBufferShared[fi] is complete now: signal the fence and queue the scene lane's
+			// PCIe copy + display-GPU FSR 4.1 before running FillFrameBufferFromScene (which only
+			// reads HUDLessBufferShared[fi] via SRV), so the render GPU's copy engine overlaps with
+			// the 4K stretch blit and copy back to kFrameBuffer (plans/EARLY-TRANSFER-TIMING.md).
+			dx12SwapChain->TransferEarlyLanes(CrossAdapterBridge::LaneTiming::kHudless);
+			// With bEarlyUnpack the display GPU has the scene, depth and motion vectors queued now, so
+			// FSR 4.1 starts while this GPU is still drawing the UI. Otherwise it starts at Present.
+			// (In second-GPU mode the display thread queues it, right after those reads.)
+			if (frameUpscaled[fi]) {
+				SecondaryUpscale::GetSingleton()->BeginFrame(fi, extentWidth, extentHeight, frame.jitterX, frame.jitterY,
+					frame.sharpness);
+				dx12SwapChain->StartUpscale(fi);
+			}
+
+			if (canBlit)
+				FillFrameBufferFromScene(context, swapChainResource.get(), extentWidth, extentHeight);
+			return;
+		}
+
+		if (canBlit && a_preWidthRatio > 0.0f && a_preHeightRatio > 0.0f &&
+			(a_preWidthRatio < 0.999f || a_preHeightRatio < 0.999f)) {
+			// Safety net: DrawWorld::Imagespace rendered into a dynamic-resolution corner without
+			// UpdateUpscaling reporting an upscaled frame (e.g. a skipped Render_PreUI frame).
+			// Stretch the corner to display size for the UI, without enabling FSR 4.1 or FG
+			// (depth and motion vectors were not updated this frame).
+			const UINT blitW = static_cast<UINT>(static_cast<float>(dx12SwapChain->swapChainDesc.Width) * a_preWidthRatio);
+			const UINT blitH = static_cast<UINT>(static_cast<float>(dx12SwapChain->swapChainDesc.Height) * a_preHeightRatio);
+			if (blitW > 0 && blitH > 0 && blitW <= laneWidth && blitH <= laneHeight) {
+				frame.captured = true;
+				const D3D11_BOX box{ 0, 0, 0, blitW, blitH, 1 };
+				context->CopySubresourceRegion(HUDLessBufferShared[fi]->resource.get(), 0, 0, 0, 0, swapChainResource.get(), 0, &box);
+				FillFrameBufferFromScene(context, swapChainResource.get(), blitW, blitH);
+				static bool loggedFallback = false;
+				if (!loggedFallback) {
+					REX::WARN("[FSR4] PostDisplay: stretched unscaled dynamic-res frame ({}x{}, ratio {:.3f}x{:.3f}) to display size",
+						blitW, blitH, a_preWidthRatio, a_preHeightRatio);
+					loggedFallback = true;
+				}
 			}
 		}
 
-		static bool loggedOnce = false;
-		if (!loggedOnce && scaled) {
-			REX::INFO("[FSR4] PostDisplay: scene {}x{} captured for the display GPU, frame buffer filled for the UI (frameIdx={})",
-				laneWidth, laneHeight, fi);
-			loggedOnce = true;
-		}
-
 		dx12SwapChain->TransferEarlyLanes(CrossAdapterBridge::LaneTiming::kHudless);
-		// With bEarlyUnpack the display GPU has the scene, depth and motion vectors queued now, so
-		// FSR 4.1 starts while this GPU is still drawing the UI. Otherwise it starts at Present.
-		// (In second-GPU mode the display thread queues it, right after those reads.)
-		if (frameUpscaled[fi]) {
-			SecondaryUpscale::GetSingleton()->BeginFrame(fi, frame.jitterX, frame.jitterY, frame.sharpness);
-			dx12SwapChain->StartUpscale(fi);
-		}
 		return;
 	}
 
@@ -1022,16 +1137,28 @@ bool Upscaling::CreateSceneBlit()
 	if (dx12SwapChain->swapChainDesc.Format != DXGI_FORMAT_R8G8B8A8_UNORM)
 		return false;
 
-	const std::string renderW = std::to_string(laneWidth);
-	const std::string renderH = std::to_string(laneHeight);
+	// The render size comes per frame in b0 (the quality mode can change in game).
 	const std::string displayW = std::to_string(dx12SwapChain->swapChainDesc.Width);
 	const std::string displayH = std::to_string(dx12SwapChain->swapChainDesc.Height);
-	const D3D_SHADER_MACRO defines[] = { { "RENDER_WIDTH", renderW.c_str() }, { "RENDER_HEIGHT", renderH.c_str() },
-		{ "DISPLAY_WIDTH", displayW.c_str() }, { "DISPLAY_HEIGHT", displayH.c_str() }, { nullptr, nullptr } };
+	const D3D_SHADER_MACRO defines[] = { { "DISPLAY_WIDTH", displayW.c_str() }, { "DISPLAY_HEIGHT", displayH.c_str() },
+		{ nullptr, nullptr } };
 	sceneBlitCS = (ID3D11ComputeShader*)CompileShader(MGPU_SHADER(L"SecondaryUpscaleCS.hlsl"),
 		"cs_5_0", "Blit", defines);
 	if (!sceneBlitCS)
 		return false;
+
+	{
+		winrt::com_ptr<ID3D11Device> device;
+		reinterpret_cast<ID3D11DeviceContext*>(RE::BSGraphics::GetRendererData()->context)->GetDevice(device.put());
+		D3D11_BUFFER_DESC constantsDesc{};
+		constantsDesc.ByteWidth = sizeof(SecondaryUpscale::BlitConstants);
+		constantsDesc.Usage = D3D11_USAGE_DEFAULT;
+		constantsDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+		if (!device || FAILED(device->CreateBuffer(&constantsDesc, nullptr, sceneBlitConstants.put())))
+			return false;
+		sceneBlitConstantsWidth = 0;
+		sceneBlitConstantsHeight = 0;
+	}
 
 	D3D11_TEXTURE2D_DESC desc{};
 	desc.Width = dx12SwapChain->swapChainDesc.Width;
@@ -1051,7 +1178,7 @@ bool Upscaling::CreateSceneBlit()
 	return true;
 }
 
-void Upscaling::FillFrameBufferFromScene(ID3D11DeviceContext* a_context, ID3D11Resource* a_frameBuffer)
+void Upscaling::FillFrameBufferFromScene(ID3D11DeviceContext* a_context, ID3D11Resource* a_frameBuffer, UINT a_width, UINT a_height)
 {
 	auto dx12SwapChain = DX12SwapChain::GetSingleton();
 	const UINT fi = dx12SwapChain->frameIndex;
@@ -1059,6 +1186,17 @@ void Upscaling::FillFrameBufferFromScene(ID3D11DeviceContext* a_context, ID3D11R
 	// The frame buffer is written below; unbind it the way Upscaling.dll does before its own
 	// upscale writes it at this point of the frame.
 	a_context->OMSetRenderTargets(0, nullptr, nullptr);
+
+	// This frame's corner of the scene lane, with the same constants the display GPU's Composite gets.
+	if (sceneBlitConstantsWidth != a_width || sceneBlitConstantsHeight != a_height) {
+		const auto constants = SecondaryUpscale::MakeBlitConstants(a_width, a_height,
+			dx12SwapChain->swapChainDesc.Width, dx12SwapChain->swapChainDesc.Height);
+		a_context->UpdateSubresource(sceneBlitConstants.get(), 0, nullptr, &constants, 0, 0);
+		sceneBlitConstantsWidth = a_width;
+		sceneBlitConstantsHeight = a_height;
+	}
+	ID3D11Buffer* constantBuffers[1] = { sceneBlitConstants.get() };
+	a_context->CSSetConstantBuffers(0, 1, constantBuffers);
 
 	ID3D11ShaderResourceView* views[1] = { HUDLessBufferShared[fi]->srv.get() };
 	a_context->CSSetShaderResources(0, 1, views);
@@ -1071,6 +1209,8 @@ void Upscaling::FillFrameBufferFromScene(ID3D11DeviceContext* a_context, ID3D11R
 	a_context->CSSetShaderResources(0, 1, nullViews);
 	ID3D11UnorderedAccessView* nullUavs[1] = { nullptr };
 	a_context->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
+	ID3D11Buffer* nullBuffers[1] = { nullptr };
+	a_context->CSSetConstantBuffers(0, 1, nullBuffers);
 	a_context->CSSetShader(nullptr, nullptr, 0);
 
 	a_context->CopyResource(a_frameBuffer, sceneBlitTarget->resource.get());
@@ -1078,7 +1218,7 @@ void Upscaling::FillFrameBufferFromScene(ID3D11DeviceContext* a_context, ID3D11R
 
 void Upscaling::GenerateUIBuffer()
 {
-	if (!d3d12Interop || !setupBuffers || !generateUIBufferCS)
+	if (!d3d12Interop || !setupBuffers || !generateUIBufferCS || !UIColorAlphaShared[DX12SwapChain::GetSingleton()->frameIndex])
 		return;
 
 	auto dx12SwapChain = DX12SwapChain::GetSingleton();
@@ -1142,22 +1282,34 @@ void Upscaling::GenerateUIBuffer()
 
 void Upscaling::Reset()
 {
+	// The next frame decides its own lane extent at its first hook.
+	extentLatched = false;
+
 	if (!d3d12Interop)
 		return;
 
 	if (!setupBuffers)
 		CreateFrameGenerationResources();
 
+	// In second-GPU FSR 4.1 mode, upscaled frames overwrite the active extent of all three lanes
+	// every frame and non-upscaled frames (menus/loading) skip both FSR 4.1 and frame generation,
+	// so clearing the shared targets every frame only wastes render-GPU bandwidth (~44 MB/frame).
+	if (secondaryUpscaleLanes)
+		return;
+
 	auto rendererData = RE::BSGraphics::GetRendererData();
 	auto context = reinterpret_cast<ID3D11DeviceContext*>(rendererData->context);
 
 	auto dx12SwapChain = DX12SwapChain::GetSingleton();
 
+	const UINT fi = dx12SwapChain->frameIndex;
 	FLOAT clearColor[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-	context->ClearRenderTargetView(HUDLessBufferShared[dx12SwapChain->frameIndex]->rtv.get(), clearColor);
-	context->ClearRenderTargetView(depthBufferShared[dx12SwapChain->frameIndex]->rtv.get(), clearColor);
-	context->ClearRenderTargetView(motionVectorBufferShared[dx12SwapChain->frameIndex]->rtv.get(), clearColor);
-	context->ClearRenderTargetView(UIColorAlphaShared[dx12SwapChain->frameIndex]->rtv.get(), clearColor);
+	if (hudlessActive && HUDLessBufferShared[fi])
+		context->ClearRenderTargetView(HUDLessBufferShared[fi]->rtv.get(), clearColor);
+	context->ClearRenderTargetView(depthBufferShared[fi]->rtv.get(), clearColor);
+	context->ClearRenderTargetView(motionVectorBufferShared[fi]->rtv.get(), clearColor);
+	if (UIColorAlphaShared[fi])
+		context->ClearRenderTargetView(UIColorAlphaShared[fi]->rtv.get(), clearColor);
 }
 
 struct WindowSizeChanged
@@ -1175,6 +1327,21 @@ struct SetUseDynamicResolutionViewportAsDefaultViewport
 		const gtt::Scope timing(gtt::Cat::kPostDisplay);
 		auto upscaling = Upscaling::GetSingleton();
 
+		// Capture the dynamic resolution ratio DrawWorld::Imagespace rendered with before func()
+		// chains into up::'s hook and resets it to 1.0f.
+		float preWidthRatio = 1.0f;
+		float preHeightRatio = 1.0f;
+		if (!a_true && This) {
+			if (REX::FModule::IsRuntimeOG()) {
+				const auto base = reinterpret_cast<std::uintptr_t>(This);
+				preWidthRatio = *reinterpret_cast<const float*>(base + 0xF88);
+				preHeightRatio = *reinterpret_cast<const float*>(base + 0xF8C);
+			} else {
+				preWidthRatio = This->dynamicWidthRatio;
+				preHeightRatio = This->dynamicHeightRatio;
+			}
+		}
+
 		{
 			const gtt::Scope game(gtt::Cat::kGame);
 			func(This, a_true);
@@ -1185,7 +1352,7 @@ struct SetUseDynamicResolutionViewportAsDefaultViewport
 		if (!a_true) {
 			// Imagespace just completed — capture HUDLess (pre-UI scene)
 			upscaling->imagespaceComplete = true;
-			upscaling->PostDisplay();
+			upscaling->PostDisplay(preWidthRatio, preHeightRatio);
 		} else {
 			upscaling->imagespaceComplete = false;
 		}

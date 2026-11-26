@@ -42,7 +42,10 @@ struct FramePacket
 {
 	UINT slot = 0;                     // frame slot (the game thread's frameIndex)
 	UINT64 bridgeFrame = 0;            // CrossAdapterBridge::SlotFrame(slot) after this frame's Transfer
-	UINT64 d3d11FenceValue = 0;        // single-GPU mode: the D3D11 signal the display queue waits for
+	UINT64 d3d11FenceValue = 0;        // D3D11 signal value the render copy (or single-GPU display queue) waits for
+	UINT extentWidth = 0;              // variable-lane render corner for this frame (TransferThread)
+	UINT extentHeight = 0;
+	LARGE_INTEGER presentQpc{};        // game thread's QPC at Present (for timeline stats)
 	UINT syncInterval = 0;             // as FFX's Present gets it
 	UINT flags = 0;
 	bool crossAdapter = false;         // second GPU, transport up at Present
@@ -89,10 +92,20 @@ public:
 	// False when the thread is stopping or gone: the caller presents the frame itself.
 	bool PushFrame(const FramePacket& a_packet);
 
+	// Split handoff when TransferThread runs ahead of DisplayThread: the game thread acquires a slot
+	// (same back-pressure wait and stats as PushFrame), passes the frame to TransferThread, and
+	// TransferThread calls EnqueueAcquiredFrame once Transfer completes. CancelAcquiredFrame undoes
+	// AcquireFrameSlot if TransferThread refused the work (stopping).
+	bool AcquireFrameSlot();
+	void CancelAcquiredFrame() noexcept;
+	void EnqueueAcquiredFrame(const FramePacket& a_packet);
+
 	// Finishes what was pushed and ends the thread (waits up to a_timeoutMs). Running() is false afterwards.
+	// a_discard (process exit): the work not started yet is dropped instead, so no further frame reaches
+	// either GPU and FFX's Present is not called again; only the item in progress is finished.
 	// True when the thread has ended (or never ran); false on a timeout, or on the display thread itself.
 	// While it is still alive nobody else may present: FFX's Present may still be running there.
-	bool Stop(DWORD a_timeoutMs) noexcept;
+	bool Stop(DWORD a_timeoutMs, bool a_discard = false) noexcept;
 	// The thread exists (it may be finishing its last work after Stop).
 	[[nodiscard]] bool Alive() noexcept;
 
@@ -118,6 +131,7 @@ private:
 	UINT64 framesFinished = 0;
 	UINT maxInFlight = 1;
 	bool stopping = false;
+	bool discard = false;                // Stop(.., true): drop the queue instead of finishing it
 	bool alive = false;                  // the thread runs (set by Start, cleared by the thread as it ends)
 	std::atomic<bool> running{ false };  // frames are handed over (Start .. Stop)
 	std::atomic<bool> fallback{ false };
@@ -143,4 +157,59 @@ private:
 	UINT64 statBacklogSum = 0;        // frames waiting behind the one taken
 	UINT64 statBacklogMax = 0;
 	UINT64 statErrors = 0;
+};
+
+// TransferThread - the render GPU's D3D12 cross-adapter copy submissions (bridge Side A) off Fallout 4's
+// game thread (phase 3 of plans/CPU-BOUND.md). Runs in strict FIFO order ahead of DisplayThread:
+//   kGroup    early world/hudless TransferGroup -> forwards kEarlyUnpack to DisplayThread
+//   kUpscale  forwards kUpscale to DisplayThread (preserves ordering after kEarlyUnpack)
+//   kFrame    Present's Transfer + bridge LogStats -> forwards kFrame to DisplayThread
+// Never touches D3D11 and never spins; sleeps on a condition variable between submissions.
+class TransferThread
+{
+public:
+	enum class Kind : std::uint8_t
+	{
+		kGroup,
+		kUpscale,
+		kFrame
+	};
+
+	struct Work
+	{
+		Kind kind = Kind::kFrame;
+		UINT slot = 0;
+		UINT64 producerValue = 0;  // kGroup: D3D11 signal value for copyQueueA->Wait
+		CrossAdapterBridge::LaneTiming timing = CrossAdapterBridge::LaneTiming::kPresent;
+		UINT extentWidth = 0;
+		UINT extentHeight = 0;
+		bool earlyUnpack = false;
+		FramePacket packet{};  // kFrame
+	};
+
+	TransferThread() = default;
+	TransferThread(const TransferThread&) = delete;
+	TransferThread& operator=(const TransferThread&) = delete;
+
+	bool Start();
+	[[nodiscard]] bool Running() const noexcept { return running.load(std::memory_order_relaxed); }
+
+	bool Push(const Work& a_work);
+	bool Stop(DWORD a_timeoutMs, bool a_discard = false) noexcept;
+	[[nodiscard]] bool Alive() noexcept;
+	[[nodiscard]] bool OnThisThread() const noexcept;
+
+private:
+	void Run() noexcept;
+	void RunItem(Work& a_work) noexcept;
+
+	std::mutex mutex;
+	std::condition_variable workReady;
+	std::condition_variable workDone;
+	std::deque<Work> queue;
+	bool stopping = false;
+	bool discard = false;
+	bool alive = false;
+	std::atomic<bool> running{ false };
+	std::atomic<DWORD> threadId{ 0 };
 };

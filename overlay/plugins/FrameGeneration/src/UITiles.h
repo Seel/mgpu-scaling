@@ -25,8 +25,10 @@ class UITiles
 public:
 	static UITiles* GetSingleton()
 	{
-		static UITiles singleton;
-		return &singleton;
+		// Never destroyed: at DLL_PROCESS_DETACH of an ending process the GPU drivers are already gone, and a
+		// destructor would release D3D12 objects into them (CrossAdapterBridge::OnProcessExit).
+		static UITiles* singleton = new UITiles();
+		return singleton;
 	}
 
 	// Every Present, on the render thread. a_measure: this frame was upscaled on the display GPU and

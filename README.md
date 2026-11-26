@@ -447,8 +447,15 @@ section of `Data\MCM\Settings\MGPUScaling.ini`) and restart. It is the shipped d
 upscaler is part of the same DLL (FO4Upscaling's `Upscaling` at the same commit, plus this mode); no
 other `Upscaling.dll` may be installed (doodlum's cannot do this, and two would hook the same calls).
 Needs `iFSRRuntime = 1` and `bAsyncUnpack = 1`. `iQualityMode` picks the render resolution
-(1 Quality 1.5×, 2 Balanced 1.7×, 3 Performance 2×, 0 Native AA). Changing the method or the
-quality mode needs a restart: the transport and the FSR 4.1 context are sized for it at startup.
+(1 Quality 1.5×, 2 Balanced 1.7×, 3 Performance 2×, 4 Ultra Performance 3×, 0 Native AA). Changing
+the method needs a restart. **The quality mode can be changed in game**: the lanes, the 9060's VRAM
+blocks and the FSR 4.1 context are sized once for Quality's render size, and each frame fills and
+sends only the top-left corner it was rendered at (PCIe and FSR 4.1 cost follow the mode; FSR 4.1's
+history is reset on the change). Native AA (render = display size) is the exception: it is upscaled
+on the 9060 only when the game starts in it (then everything is sized for 4K and every mode switches
+live); switched to in game, it renders natively with TAA instead (`[FSR4] ... native resolution with
+TAA while that mode is set`). Starting in Balanced, Performance or Ultra Performance also sizes for
+Quality, so a session started in Ultra Performance uses as much VRAM as one started in Quality.
 
 How a frame goes:
 
@@ -484,9 +491,17 @@ no longer turns it off; see the next section.
 ```
 [FSR4] upscaler providers offered for the display GPU: 4.1.2, 3.1.6, 2.3.4
 [FSR4] upscaler 4.1.2 on the display GPU: 2560x1440 -> 3840x2160, 317.5 MB
-[FSR4] upscaling on the display GPU: the game renders 2560x1440 (Quality), FSR 4.1.2 upscales to 3840x2160
+[FSR4] upscaling on the display GPU: FSR 4.1.2 upscales to 3840x2160, the game renders at most 2560x1440 (Quality); the quality mode can be changed in game up to that
 [FSR4] lanes bound: scene, depth and motion vectors 2560x1440 -> FSR 4.1 3840x2160; the UI is composited over it
 [FSR4] 2560x1440 -> 3840x2160: 710 frames upscaled, 0 at full resolution, 1 history resets | FSR 4.1.2 on the display GPU avg 3.30 ms max 3.80 ms | UI composite + copy avg 0.25 ms max 0.40 ms
+```
+
+After a quality-mode change in game (here to Performance), one line from each side, and the 10 s line
+shows the new size:
+
+```
+[FSR4] render size 2560x1440 -> 1920x1080 (quality mode changed in game); the lanes carry that corner of their 2560x1440
+[FSR4] render size 2560x1440 -> 1920x1080 (quality mode changed in game); FSR 4.1 history reset
 ```
 
 (Expected lines, not a capture.) The upscaler's side, in the same log:
@@ -656,21 +671,40 @@ session**, so it cannot go unnoticed:
 drivers are still loaded: the first build did it the other way round in its destructors, after the
 drivers had begun unloading, and the PC hung on Alt+F4. The plugin now hooks the two ways a process
 ends, `ntdll!RtlExitUserProcess` (behind `ExitProcess` and the CRT's `exit`) and
-`kernelbase!TerminateProcess` (Fallout4.exe imports both). There it waits up to 2 s for the copies in
-flight, closes the 3090's views, then frees the blocks, and logs it. The render thread holds a lock
-for each frame's bridge work, so this never lands mid-frame. The hooks are only installed when the
-entry points start with known prologue instructions (the detour library cannot relocate RIP-relative
-ones); if they cannot be installed, the direct copy stays off. After the plugin's own DLL detach
-has begun, nothing calls into the Vulkan driver any more. On the D3D12 route the same order holds:
-the 3090's views close first, then the 9060's upload heaps are freed; if the GPUs are still busy
-after 2 s, the heaps are left to Windows' process teardown rather than freed under the 9060.
+`kernelbase!TerminateProcess` (Fallout4.exe imports both). There, on whichever thread ends the game:
+1. Nothing new may reach either GPU any more: the bridge refuses all work, and the game thread's
+   Present returns at once if it is still running.
+2. The display thread drops the frames it has not started and ends (a frame already in FFX's Present
+   gets 2 s).
+3. It waits up to 2 s each for the 3090's copies into the 9060's VRAM and the 9060's reads of them.
+   Only if both GPUs are idle and no GPU was lost does it close the 3090's views and then free the
+   blocks (`both GPUs idle, closed the render GPU's views ..., then freed the blocks`). Otherwise it
+   releases nothing, not even the views, because a view closed under a copy that is still writing
+   through it is as unsafe as a block freed under it. Windows frees everything with the process
+   (`..., but <why>; nothing released`).
+
+The render thread holds a lock for each frame's bridge work, so this never lands mid-frame. The
+plugin's objects are never destroyed, so no destructor releases anything at DLL detach, after the
+drivers have unloaded. The hooks are only installed when the entry points start with known prologue
+instructions (the detour library cannot relocate RIP-relative ones); if they cannot be installed,
+the direct copy stays off.
+
+**A lost GPU.** Before every copy between the GPUs, and before the guard reads a block through the
+CPU, the plugin asks both D3D12 devices whether they were removed (a driver reset after a hang, or a
+GPU fault). Once one was, nothing crosses between the GPUs for the rest of the session, the blocks
+are never read or released again, and the log says
+`[FG-GPU1] the display GPU was lost (device removed, reason 0x887a0006: ...)` (or `render`). A GPU
+that was reset may give the blocks' VRAM to something else while the other GPU still writes to the
+old place, so a driver reset is the one case where carrying on would be dangerous. The game itself
+will usually crash after that; restart it.
 
 Needs `bAsyncUnpack = 1`, Resizable BAR (Smart Access Memory) on the 9060, and either D3D12 GPU
 upload heaps or its Vulkan driver. If any of it is missing, or any setup step fails, the log says
 which and the frames go through system memory as before, with frame generation unaffected. Extra
 VRAM on the 9060: the payload × frames in flight on the D3D12 route (~230 MB at 4K FSR 4.1 Quality
 with 3 frames in flight), twice that on the Vulkan route (block + landing heap, ~460 MB). Not
-tested: sleep/resume or a driver reset while the game runs.
+tested: sleep/resume or a driver reset while the game runs (the lost-GPU handling above is built for
+the reset, but it has not been seen in game).
 
 D3D12 route:
 

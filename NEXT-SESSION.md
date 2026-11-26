@@ -1,5 +1,64 @@
 # Next session: start here
 
+## Open: quality mode switches in game with FSR 4.1 on the second GPU (2026-11-17, not run yet)
+
+Before: any quality mode other than the start one made the game render natively until a restart
+(`ReadyFor` wanted the exact size). Now everything is sized once for Quality's render size (or 4K when
+the game starts in Native AA), and each frame uses the top-left corner it was rendered at:
+`Upscaling::LatchLaneExtent` (once per frame, from the upscaler's per-frame size) ->
+`CrossAdapterBridge::SetFrameExtent` (recorded per slot; both GPUs copy that box of the render-resolution
+lanes) -> `SecondaryUpscale::BeginFrame` (per-slot render size: FSR 4.1's `renderSize` and motion-vector
+scale, frame generation's `frameOverride`, the composite) -> `SecondaryUpscaleCS.hlsl` takes the render
+size and scale in b0 instead of compile-time defines (one `MakeBlitConstants` for both GPUs, so the
+background stays bit-identical). FSR 4.1's history resets on a size change. The PCIe stat line counts
+what was really copied. User-visible cost: a session started below Quality now sizes for Quality.
+Not set: `FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION` (sizes only change on a mode switch, with a reset).
+
+**Test**: start in Quality; switch to Balanced, Performance, Ultra Performance and back in MCM, with
+frame generation on. Look at: picture sharp and in place after each switch (no offset or stretched
+corner), the UI composite (HUD text clean, no ghost of the old size), generated frames (50%), the
+`[FSR4] render size ... ->` lines, the 10 s `[FSR4] WxH ->` line, and `MB/frame` dropping with the mode.
+Native AA in game should log the WARN and render natively. Then quit (exit lines as below).
+
+## Open: PC hangs after quitting / changing upscaling settings (2026-11-17)
+
+The user reports that the game, and sometimes the whole PC, crashes after closing the game or after
+changing the upscaling quality in MCM. They saw it before the display thread too, "when one GPU is
+removed while the other still talks to it". Evidence (Event Log):
+- **Four hard hangs**: Nov 10 at 05:15, 06:08 and 06:18, and Nov 11 at 02:57, all with the 11-09
+  19:21 build. Kernel-Power 41, BugcheckCode 0, power-button timestamp, no dump, no WHEA: the same
+  signature as the Nov 8 Alt+F4 hang. None of these runs' logs were kept (the log is overwritten at
+  every start). The 9060 drives the monitor, so a hung 9060 looks like a dead PC even if Windows
+  still runs.
+- `nvlddmkm` event 153 at 11-17 02:36 (a 3090 driver reset); unknown whether the game was running.
+- Fallout4 dump 11-10 06:47: Community Shaders aborts in a static destructor at DLL detach
+  (`UnifiedWater` singleton). That one is not ours, but it shows the game sometimes ends through
+  `ExitProcess`, which runs every DLL's destructors after the drivers have detached.
+
+No mechanism in the code is proven; the quality change only switches the upscaler to native
+(`ReadyFor` size mismatch) and found no cross-GPU path. Fixed what can let one GPU touch the other
+after it is gone (build of 2026-11-17, `CrossAdapterBridge::OnProcessExit`, README "At exit" and
+"A lost GPU"):
+1. At exit the bridge first refuses all work and the game thread's Present returns at once (before:
+   an exit on another thread let the game thread keep transferring, and present on its own thread
+   next to a still-running display thread).
+2. The display thread drops the frames it has not started (before: it presented them all, with only
+   1 s to do it).
+3. If the GPUs are not idle after 2 s, nothing is released, not even the 3090's views (before: the
+   views were closed while the 3090's copies through them might still be queued).
+4. The six singletons are never destroyed: no D3D12 release at DLL detach on the `ExitProcess` path.
+5. Lost GPU: `GetDeviceRemovedReason` on both devices before every transfer/unpack. After a reset no
+   more P2P copies and no CPU reads of the 9060's VRAM blocks (the 3090 used to keep writing into
+   the reset 9060 every frame until the game died).
+
+**Test**: quit ~10 times (Alt+F4, main menu, quit from the pause menu), and change Quality Mode in
+MCM a few times, then quit. Keep each log (`tools/save-runs.ps1`). The last lines should be
+`display thread N ended` (maybe after `... item(s) not started yet dropped`) and `direct GPU copy:
+... both GPUs idle, closed the render GPU's views ..., then freed the blocks`. Look for
+`nothing released` (says why) and `GPU was lost`. If a hang still happens: note the time and what
+was done just before; the next start's log is gone, so save the previous one first. A further step
+if it does: `bDirectGPUCopy = 0` for a few sessions, to tell the direct copy apart from the rest.
+
 ## Current focus: slow sessions after load screens -> [plans/SLOW-SESSIONS.md](plans/SLOW-SESSIONS.md)
 
 Some load screens leave the game at half the frame cap (or somewhat lower) until the next load; the user

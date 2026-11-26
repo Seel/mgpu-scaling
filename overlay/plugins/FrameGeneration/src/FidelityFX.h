@@ -60,8 +60,10 @@ class FidelityFX
 public:
 	static FidelityFX* GetSingleton()
 	{
-		static FidelityFX singleton;
-		return &singleton;
+		// Never destroyed: at DLL_PROCESS_DETACH of an ending process the GPU drivers are already gone, and a
+		// destructor would release D3D12 objects into them (CrossAdapterBridge::OnProcessExit).
+		static FidelityFX* singleton = new FidelityFX();
+		return singleton;
 	}
 
 	// iFSRRuntime. kLegacy is what this plugin shipped with and is driven exactly as before.
