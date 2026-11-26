@@ -1,5 +1,19 @@
 # Next session: start here
 
+## Open: Fallout 4 1.10.163 (OG, `D:\games\Fallout 4 GOTY`, F4SE 0.6.23) crashed on starting/loading a game (2026-11-26)
+
+Buffout: `AAAMGPUScaling.dll` -> `RE::UI::GetMenu` -> `Fallout4.exe+1333030` (address-library ID 0) -> null
+read, on the first world frame (`up::Upscaling::CheckNativeMenuOpen`). CommonLibF4 at the pinned revision
+(2026-04-26) takes `BSReadWriteLock::lock_read` inline in `UI::GetMenu`, and that ID is `{ 0, 2267897 }`:
+no OG address, so the call jumped into an unrelated function. Not F4SE. Fixed: the six native-render
+menus are tracked from `MenuOpenCloseEvent` (`Upscaling::nativeMenusOpen`), no per-frame menu-map lookup
+or lock on any runtime. Every other address the plugin uses has an OG ID and OG offsets.
+
+**Test** on OG: start and load a game; open the Pip-Boy, a container, a terminal, barter, examine (the
+`[UPSCALE] <menu> open: rendering natively` / `closed` lines, picture native in each), a load screen,
+then quit. Both A/B packages (`D:\fgb\MGPU-Scaling-EarlyWorld.zip`, `...-MergedHudless.zip`) carry the
+fix. This was the first fault on OG; others may hide behind it.
+
 ## Open: quality mode switches in game with FSR 4.1 on the second GPU (2026-11-17, not run yet)
 
 Before: any quality mode other than the start one made the game render natively until a restart

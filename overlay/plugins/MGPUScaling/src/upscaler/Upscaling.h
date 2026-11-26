@@ -6,6 +6,8 @@
 #include "Streamline.h"
 
 #include <array>
+#include <atomic>
+#include <cstdint>
 #include <initializer_list>
 #include <memory>
 #include <vector>
@@ -149,7 +151,19 @@ public:
 	 * Falls back to FSR if DLSS is not available but preferred
 	 */
 	UpscaleMethod GetUpscaleMethod(bool a_checkMenu);
+
+	/**
+	 * @brief Whether this frame renders natively: a freeze-frame menu background, or (bNativeInMenus)
+	 * one of the menus that draw their own 3D
+	 *
+	 * Those menus' open state comes from MenuOpenCloseEvent (ProcessEvent), not from a lookup in the
+	 * UI's menu map: CommonLibF4's UI::GetMenu takes BSReadWriteLock::lock_read, which has no address
+	 * for Fallout 4 1.10.163, so the lookup crashed that version on its first world frame.
+	 */
 	bool CheckNativeMenuOpen();
+
+	/// One bit per menu in Upscaling.cpp's kNativeMenuNames, set while that menu is open (ProcessEvent).
+	std::atomic<std::uint32_t> nativeMenusOpen{ 0 };
 
 	/**
 	 * @brief Get quality mode, clamped for ENB compatibility
@@ -166,7 +180,8 @@ public:
 	 * @param a_source Event source (unused)
 	 * @return Event control flag
 	 *
-	 * Reloads settings when pause menu is closed
+	 * Tracks the menus that render natively (nativeMenusOpen) and reloads settings when the pause
+	 * menu is closed
 	 */
 	RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent& a_event, RE::BSTEventSource<RE::MenuOpenCloseEvent>*);
 

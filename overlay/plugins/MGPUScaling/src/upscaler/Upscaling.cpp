@@ -1,6 +1,7 @@
 #include "Upscaling.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <SimpleIni.h>
 
@@ -20,6 +21,32 @@ namespace up
 {
 
 extern bool enbLoaded;
+
+namespace
+{
+	// The menus FO4Upscaling renders natively (they draw their own 3D during the UI pass), in the order
+	// CheckNativeMenuOpen reports them. Bit i of Upscaling::nativeMenusOpen is kNativeMenuNames[i].
+	constexpr const char* kNativeMenuNames[] = { "ExamineMenu", "PipboyMenu", "LoadingMenu", "TerminalMenu", "ContainerMenu",
+		"BarterMenu" };
+	static_assert(std::size(kNativeMenuNames) <= 32);
+
+	// Index into kNativeMenuNames, or -1. Compared as BSFixedStrings (one string-pool entry per name,
+	// case-insensitive, like the menu map's keys); built on the first menu event, when the string pool exists.
+	int NativeMenuIndex(const RE::BSFixedString& a_name)
+	{
+		static const auto names = [] {
+			std::array<RE::BSFixedString, std::size(kNativeMenuNames)> result;
+			for (std::size_t i = 0; i < result.size(); ++i)
+				result[i] = RE::BSFixedString(kNativeMenuNames[i]);
+			return result;
+		}();
+		for (std::size_t i = 0; i < names.size(); ++i) {
+			if (a_name == names[i])
+				return static_cast<int>(i);
+		}
+		return -1;
+	}
+}
 
 // plans/CPU-BOUND.md: each hook's own work is timed as the upscaler's (on the game thread); the time spent
 // in the game function it wraps is the game's.
@@ -443,6 +470,16 @@ void Upscaling::OnDataLoaded()
 
 RE::BSEventNotifyControl Upscaling::ProcessEvent(const RE::MenuOpenCloseEvent& a_event, RE::BSTEventSource<RE::MenuOpenCloseEvent>*)
 {
+	// The menus that render natively: their open state for CheckNativeMenuOpen.
+	if (const int menu = NativeMenuIndex(a_event.menuName); menu >= 0) {
+		const std::uint32_t bit = 1u << menu;
+		if (a_event.opening)
+			nativeMenusOpen.fetch_or(bit, std::memory_order_relaxed);
+		else
+			nativeMenusOpen.fetch_and(~bit, std::memory_order_relaxed);
+		return RE::BSEventNotifyControl::kContinue;
+	}
+
 	// Reload settings when closing MCM menu
 	if (a_event.menuName == "PauseMenu") {
 		if (!a_event.opening) {
@@ -1019,22 +1056,10 @@ bool Upscaling::CheckNativeMenuOpen()
 	if (freezeFrame)
 		return true;
 
-	// Cache BSFixedStrings once so GetMenuOpen does not hash & lock the global string pool 6x per frame.
-	static const std::pair<RE::BSFixedString, const char*> kNativeMenus[] = {
-		{ "ExamineMenu", "ExamineMenu" },
-		{ "PipboyMenu", "PipboyMenu" },
-		{ "LoadingMenu", "LoadingMenu" },
-		{ "TerminalMenu", "TerminalMenu" },
-		{ "ContainerMenu", "ContainerMenu" },
-		{ "BarterMenu", "BarterMenu" },
-	};
-	const char* openMenu = nullptr;
-	for (const auto& [name, label] : kNativeMenus) {
-		if (ui->GetMenuOpen(name)) {
-			openMenu = label;
-			break;
-		}
-	}
+	// Kept up to date by ProcessEvent from MenuOpenCloseEvent. Not ui->GetMenuOpen: CommonLibF4's UI::GetMenu
+	// takes BSReadWriteLock::lock_read, which has no 1.10.163 address (ID 0), and crashed that version here.
+	const std::uint32_t open = nativeMenusOpen.load(std::memory_order_relaxed);
+	const char* openMenu = open ? kNativeMenuNames[std::countr_zero(open)] : nullptr;
 
 	static const char* lastOpenMenu = nullptr;
 	static int menuLines = 0;
