@@ -369,7 +369,7 @@ void DX12SwapChain::CreateSwapChain(IDXGIFactory5* a_dxgiFactory, DXGI_SWAP_CHAI
 	if (upscaling->activeFrameGenType == Upscaling::FrameGenType::kFSR3 && secondaryGPU && swapChain &&
 		CrossAdapterBridge::GetSingleton()->IsActive())
 		SecondaryUpscale::GetSingleton()->Initialize(d3d12Device.get(), commandQueue.get(), swapChainDesc.Width,
-			swapChainDesc.Height, displayFormat);
+			swapChainDesc.Height, displayFormat, swapChainDesc.Format);
 
 	swapChainProxy = new DXGISwapChainProxy(swapChain);
 
@@ -530,13 +530,18 @@ void DX12SwapChain::SetD3D11DeviceContext(ID3D11DeviceContext* a_d3d11Context)
 	DX::ThrowIfFailed(a_d3d11Context->QueryInterface(IID_PPV_ARGS(&d3d11Context)));
 }
 
-HRESULT DX12SwapChain::GetBuffer(void** ppSurface)
+HRESULT DX12SwapChain::GetBuffer(REFIID riid, void** ppSurface)
 {
-	if (enbLoaded)
-		*ppSurface = swapChainBufferProxyENB->resource11;
-	else
-		*ppSurface = swapChainBufferProxy->resource.get();
-	return S_OK;
+	if (!ppSurface)
+		return E_POINTER;
+	ID3D11Texture2D* tex = enbLoaded ?
+	                           (swapChainBufferProxyENB ? swapChainBufferProxyENB->resource11 : nullptr) :
+	                           (swapChainBufferProxy ? swapChainBufferProxy->resource.get() : nullptr);
+	if (!tex) {
+		*ppSurface = nullptr;
+		return E_FAIL;
+	}
+	return tex->QueryInterface(riid, ppSurface);
 }
 
 HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
@@ -692,6 +697,48 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 	packet.ffx.sendHudlessFrame = upscaling->settings.sendHudlessFrame;
 	if (upscaling->activeFrameGenType == Upscaling::FrameGenType::kFSR3)
 		FidelityFX::CaptureGameState(packet.ffx);
+	// If FO4Isotope is active and exports its last presentation mapping, capture it for the display GPU's
+	// CompositeMapped pass (zero GPU sync; Isotope just ran DrawPresentation right before our Present).
+	{
+		using PFN_GetIsotopeMapping = bool (*)(void*, std::uint32_t) noexcept;
+		static const PFN_GetIsotopeMapping getIsotopeMapping = []() -> PFN_GetIsotopeMapping {
+			HMODULE mod = GetModuleHandleA("FO4Isotope.dll");
+			if (!mod)
+				return nullptr;
+			auto fn = reinterpret_cast<PFN_GetIsotopeMapping>(GetProcAddress(mod, "FO4Isotope_GetLastPresentationMapping"));
+			if (fn)
+				REX::INFO("[FG] FO4Isotope_GetLastPresentationMapping resolved: per-frame HDR mapping active");
+			else
+				REX::WARN("[FG] FO4Isotope.dll loaded without FO4Isotope_GetLastPresentationMapping export; update FO4Isotope.dll for exact HDR10 multi-GPU upscaling");
+			return fn;
+		}();
+		if (getIsotopeMapping && getIsotopeMapping(&packet.isotopeMapping, sizeof(packet.isotopeMapping))) {
+			packet.hasIsotopeMapping = true;
+			packet.isotopeMapping.reserved0 = upscaling->frameSceneDomain[frameIndex];
+			static uint32_t lastMode = 0xFFFFFFFFu;
+			static uint32_t lastEncoded = 0xFFFFFFFFu;
+			static uint32_t lastSceneDomain = 0xFFFFFFFFu;
+			static uint32_t lastAssumed = 0xFFFFFFFFu;
+			static float lastMenuWhite = -1.0f;
+			static float lastPeakWhite = -1.0f;
+			static int mappingLogs = 0;
+			const auto& m = packet.isotopeMapping;
+			if (mappingLogs < 20 &&
+				(m.mode != lastMode || m.sharedUiEncoded != lastEncoded || m.reserved0 != lastSceneDomain ||
+					m.assumedContent != lastAssumed || m.uiPaperWhiteNits != lastMenuWhite || m.displayPeakNits != lastPeakWhite)) {
+				lastMode = m.mode;
+				lastEncoded = m.sharedUiEncoded;
+				lastSceneDomain = m.reserved0;
+				lastAssumed = m.assumedContent;
+				lastMenuWhite = m.uiPaperWhiteNits;
+				lastPeakWhite = m.displayPeakNits;
+				++mappingLogs;
+				REX::INFO("[FG] FO4Isotope presentation mapping: {}x{} mode={} sharedUiEncoded={} sceneDomain={} assumedContent={} menuWhite={:.1f} refWhite={:.1f} peakWhite={:.1f}",
+					m.width, m.height, m.mode, m.sharedUiEncoded, m.reserved0, m.assumedContent, m.uiPaperWhiteNits,
+					m.sceneReferenceWhiteNits, m.displayPeakNits);
+			}
+		}
+	}
 	packet.presentQpc = packet.ffx.qpc;
 	if (!packet.presentQpc.QuadPart)
 		QueryPerformanceCounter(&packet.presentQpc);
@@ -701,9 +748,18 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 		SyncInterval = 1;
 	packet.syncInterval = SyncInterval;
 	packet.flags = Flags;
+	{
+		static bool loggedPresentFlags = false;
+		if (!loggedPresentFlags) {
+			loggedPresentFlags = true;
+			REX::INFO("[FG] first Present call: SyncInterval={}, Flags={:#x} (ALLOW_TEARING={})",
+				SyncInterval, Flags, (Flags & DXGI_PRESENT_ALLOW_TEARING) ? 1 : 0);
+		}
+	}
 
 	// The upscaler reports the next frame before it renders it.
 	upscaling->frameUpscaled[frameIndex] = false;
+	upscaling->frameSceneDomain[frameIndex] = 0;
 	upscaling->externalFrame.valid = false;
 	upscaling->externalFrame.captured = false;
 
@@ -907,7 +963,8 @@ bool DX12SwapChain::PresentDisplaySide(const FramePacket& a_packet)
 	bool upscaledFrame = false;
 	if (presentPass) {
 		upscaledFrame = upscaleLanes && a_packet.frameUpscaled && secondaryUpscale->FinishSubmit(slot);
-		secondaryUpscale->RecordPresent(commandLists[slot].get(), slot, upscaledFrame, backBuffer);
+		secondaryUpscale->RecordPresent(commandLists[slot].get(), slot, upscaledFrame, backBuffer,
+			a_packet.hasIsotopeMapping ? &a_packet.isotopeMapping : nullptr);
 	}
 
 	// Transfer frame to swap chain buffer (single-GPU path). Back buffers in another format than the
@@ -1226,6 +1283,9 @@ bool DX12SwapChain::PresentDisplaySide(const FramePacket& a_packet)
 HRESULT DX12SwapChain::GetDevice(REFIID uuid, void** ppDevice)
 {
 	if (uuid == __uuidof(ID3D11Device) || uuid == __uuidof(ID3D11Device1) || uuid == __uuidof(ID3D11Device2) || uuid == __uuidof(ID3D11Device3) || uuid == __uuidof(ID3D11Device4) || uuid == __uuidof(ID3D11Device5)) {
+		// A reference for the caller, as COM's GetDevice gives one: Streamline's swap-chain upgrade (DLSS with the
+		// proxy) releases the device it gets here.
+		d3d11Device->AddRef();
 		*ppDevice = d3d11Device.get();
 		return S_OK;
 	}
@@ -1423,13 +1483,25 @@ DXGISwapChainProxy::DXGISwapChainProxy(IDXGISwapChain4* a_swapChain)
 	swapChain = a_swapChain;
 }
 
-/****IUknown****/
+/****IUnknown****/
 HRESULT STDMETHODCALLTYPE DXGISwapChainProxy::QueryInterface(REFIID riid, void** ppvObj)
 {
-	auto ret = swapChain->QueryInterface(riid, ppvObj);
-	if (*ppvObj)
+	if (!ppvObj)
+		return E_POINTER;
+	*ppvObj = nullptr;
+	if (riid == __uuidof(IUnknown) ||
+		riid == __uuidof(IDXGIObject) ||
+		riid == __uuidof(IDXGIDeviceSubObject) ||
+		riid == __uuidof(IDXGISwapChain) ||
+		riid == __uuidof(IDXGISwapChain1) ||
+		riid == __uuidof(IDXGISwapChain2) ||
+		riid == __uuidof(IDXGISwapChain3) ||
+		riid == __uuidof(IDXGISwapChain4)) {
+		AddRef();
 		*ppvObj = this;
-	return ret;
+		return S_OK;
+	}
+	return E_NOINTERFACE;
 }
 
 ULONG STDMETHODCALLTYPE DXGISwapChainProxy::AddRef()
@@ -1475,9 +1547,9 @@ HRESULT STDMETHODCALLTYPE DXGISwapChainProxy::Present(UINT SyncInterval, UINT Fl
 	return DX12SwapChain::GetSingleton()->Present(SyncInterval, Flags);
 }
 
-HRESULT STDMETHODCALLTYPE DXGISwapChainProxy::GetBuffer(UINT, _In_ REFIID, _COM_Outptr_ void** ppSurface)
+HRESULT STDMETHODCALLTYPE DXGISwapChainProxy::GetBuffer(UINT, _In_ REFIID riid, _COM_Outptr_ void** ppSurface)
 {
-	return DX12SwapChain::GetSingleton()->GetBuffer(ppSurface);
+	return DX12SwapChain::GetSingleton()->GetBuffer(riid, ppSurface);
 }
 
 HRESULT STDMETHODCALLTYPE DXGISwapChainProxy::SetFullscreenState(BOOL, _In_opt_ IDXGIOutput*)
@@ -1524,4 +1596,135 @@ HRESULT STDMETHODCALLTYPE DXGISwapChainProxy::GetFrameStatistics(_Out_ DXGI_FRAM
 HRESULT STDMETHODCALLTYPE DXGISwapChainProxy::GetLastPresentCount(_Out_ UINT* pLastPresentCount)
 {
 	return swapChain->GetLastPresentCount(pLastPresentCount);
+}
+
+/****IDXGISwapChain1****/
+HRESULT STDMETHODCALLTYPE DXGISwapChainProxy::GetDesc1(_Out_ DXGI_SWAP_CHAIN_DESC1* pDesc)
+{
+	const HRESULT hr = swapChain->GetDesc1(pDesc);
+	if (SUCCEEDED(hr) && pDesc)
+		pDesc->Format = DX12SwapChain::GetSingleton()->swapChainDesc.Format;
+	return hr;
+}
+
+HRESULT STDMETHODCALLTYPE DXGISwapChainProxy::GetFullscreenDesc(_Out_ DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pDesc)
+{
+	return swapChain->GetFullscreenDesc(pDesc);
+}
+
+HRESULT STDMETHODCALLTYPE DXGISwapChainProxy::GetHwnd(_Out_ HWND* pHwnd)
+{
+	return swapChain->GetHwnd(pHwnd);
+}
+
+HRESULT STDMETHODCALLTYPE DXGISwapChainProxy::GetCoreWindow(_In_ REFIID refiid, _COM_Outptr_ void** ppUnk)
+{
+	return swapChain->GetCoreWindow(refiid, ppUnk);
+}
+
+HRESULT STDMETHODCALLTYPE DXGISwapChainProxy::Present1(UINT SyncInterval, UINT PresentFlags, _In_ const DXGI_PRESENT_PARAMETERS*)
+{
+	return DX12SwapChain::GetSingleton()->Present(SyncInterval, PresentFlags);
+}
+
+BOOL STDMETHODCALLTYPE DXGISwapChainProxy::IsTemporaryMonoSupported()
+{
+	return swapChain->IsTemporaryMonoSupported();
+}
+
+HRESULT STDMETHODCALLTYPE DXGISwapChainProxy::GetRestrictToOutput(_COM_Outptr_ IDXGIOutput** ppRestrictToOutput)
+{
+	return swapChain->GetRestrictToOutput(ppRestrictToOutput);
+}
+
+HRESULT STDMETHODCALLTYPE DXGISwapChainProxy::SetBackgroundColor(_In_ const DXGI_RGBA* pColor)
+{
+	return swapChain->SetBackgroundColor(pColor);
+}
+
+HRESULT STDMETHODCALLTYPE DXGISwapChainProxy::GetBackgroundColor(_Out_ DXGI_RGBA* pColor)
+{
+	return swapChain->GetBackgroundColor(pColor);
+}
+
+HRESULT STDMETHODCALLTYPE DXGISwapChainProxy::SetRotation(_In_ DXGI_MODE_ROTATION Rotation)
+{
+	return swapChain->SetRotation(Rotation);
+}
+
+HRESULT STDMETHODCALLTYPE DXGISwapChainProxy::GetRotation(_Out_ DXGI_MODE_ROTATION* pRotation)
+{
+	return swapChain->GetRotation(pRotation);
+}
+
+/****IDXGISwapChain2****/
+HRESULT STDMETHODCALLTYPE DXGISwapChainProxy::SetSourceSize(UINT Width, UINT Height)
+{
+	return swapChain->SetSourceSize(Width, Height);
+}
+
+HRESULT STDMETHODCALLTYPE DXGISwapChainProxy::GetSourceSize(_Out_ UINT* pWidth, _Out_ UINT* pHeight)
+{
+	return swapChain->GetSourceSize(pWidth, pHeight);
+}
+
+HRESULT STDMETHODCALLTYPE DXGISwapChainProxy::SetMaximumFrameLatency(UINT MaxLatency)
+{
+	return swapChain->SetMaximumFrameLatency(MaxLatency);
+}
+
+HRESULT STDMETHODCALLTYPE DXGISwapChainProxy::GetMaximumFrameLatency(_Out_ UINT* pMaxLatency)
+{
+	return swapChain->GetMaximumFrameLatency(pMaxLatency);
+}
+
+HANDLE STDMETHODCALLTYPE DXGISwapChainProxy::GetFrameLatencyWaitableObject()
+{
+	return swapChain->GetFrameLatencyWaitableObject();
+}
+
+HRESULT STDMETHODCALLTYPE DXGISwapChainProxy::SetMatrixTransform(const DXGI_MATRIX_3X2_F* pMatrix)
+{
+	return swapChain->SetMatrixTransform(pMatrix);
+}
+
+HRESULT STDMETHODCALLTYPE DXGISwapChainProxy::GetMatrixTransform(_Out_ DXGI_MATRIX_3X2_F* pMatrix)
+{
+	return swapChain->GetMatrixTransform(pMatrix);
+}
+
+/****IDXGISwapChain3****/
+UINT STDMETHODCALLTYPE DXGISwapChainProxy::GetCurrentBackBufferIndex()
+{
+	return DX12SwapChain::GetSingleton()->frameIndex;
+}
+
+HRESULT STDMETHODCALLTYPE DXGISwapChainProxy::CheckColorSpaceSupport(_In_ DXGI_COLOR_SPACE_TYPE ColorSpace, _Out_ UINT* pColorSpaceSupport)
+{
+	return swapChain->CheckColorSpaceSupport(ColorSpace, pColorSpaceSupport);
+}
+
+HRESULT STDMETHODCALLTYPE DXGISwapChainProxy::SetColorSpace1(_In_ DXGI_COLOR_SPACE_TYPE ColorSpace)
+{
+	const HRESULT hr = swapChain->SetColorSpace1(ColorSpace);
+	if (SUCCEEDED(hr)) {
+		DX12SwapChain::GetSingleton()->colorSpace = ColorSpace;
+		REX::INFO("[FG] swap chain SetColorSpace1({}) succeeded", static_cast<int>(ColorSpace));
+	} else {
+		REX::WARN("[FG] swap chain SetColorSpace1({}) failed (hr={:#010x})", static_cast<int>(ColorSpace),
+			static_cast<std::uint32_t>(hr));
+	}
+	return hr;
+}
+
+HRESULT STDMETHODCALLTYPE DXGISwapChainProxy::ResizeBuffers1(_In_ UINT, _In_ UINT, _In_ UINT, _In_ DXGI_FORMAT, _In_ UINT,
+	_In_reads_(BufferCount) const UINT*, _In_reads_(BufferCount) IUnknown* const*)
+{
+	return S_OK;
+}
+
+/****IDXGISwapChain4****/
+HRESULT STDMETHODCALLTYPE DXGISwapChainProxy::SetHDRMetaData(_In_ DXGI_HDR_METADATA_TYPE Type, _In_ UINT Size, _In_reads_opt_(Size) void* pMetaData)
+{
+	return swapChain->SetHDRMetaData(Type, Size, pMetaData);
 }

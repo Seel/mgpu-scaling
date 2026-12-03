@@ -10,6 +10,7 @@
 #include <string>
 
 #include "CrossAdapterBridge.h"
+#include "DisplayThread.h"
 #include "FidelityFX.h"
 #include "MGPUScaling.h"
 #include "Upscaling.h"
@@ -55,7 +56,7 @@ const char* SecondaryUpscale::FormatName(DXGI_FORMAT a_format)
 }
 
 bool SecondaryUpscale::Initialize(ID3D12Device* a_device, ID3D12CommandQueue* a_queue, UINT a_displayWidth,
-	UINT a_displayHeight, DXGI_FORMAT a_displayFormat)
+	UINT a_displayHeight, DXGI_FORMAT a_displayFormat, DXGI_FORMAT a_sourceFormat)
 {
 	if (planned || converting || !a_device || !a_queue)
 		return planned;
@@ -63,12 +64,15 @@ bool SecondaryUpscale::Initialize(ID3D12Device* a_device, ID3D12CommandQueue* a_
 	displayWidth = a_displayWidth;
 	displayHeight = a_displayHeight;
 	displayFormat = a_displayFormat;
+	sourceFormat = a_sourceFormat;
+	sceneFormat = a_sourceFormat;
 	device.copy_from(a_device);
 	queue = a_queue;
 
-	// The game's frames are RGBA8. Any other swap-chain format (an HDR add-on promoted it while FFX
-	// created it) needs a shader pass, because copies do not convert.
-	const bool convert = a_displayFormat != DXGI_FORMAT_R8G8B8A8_UNORM;
+	// If the swap chain has a different format than the game renders (e.g. an HDR add-on promoted
+	// it while FFX created it), copies cannot convert, so every frame goes through a shader pass.
+	// With native HDR (e.g. FO4Isotope), both formats already match (e.g. R10G10B10A2_UNORM).
+	const bool convert = a_displayFormat != a_sourceFormat;
 	if (convert) {
 		if (!Storable(a_device, a_displayFormat)) {
 			REX::CRITICAL("[FG-GPU1] the swap chain is format {} ({}), which the display GPU cannot write from a shader; "
@@ -76,22 +80,31 @@ bool SecondaryUpscale::Initialize(ID3D12Device* a_device, ID3D12CommandQueue* a_
 				static_cast<int>(a_displayFormat), FormatName(a_displayFormat));
 			return false;
 		}
-		REX::INFO("[FG-GPU1] the swap chain is {} (format {}), the game renders R8G8B8A8_UNORM: every frame is converted "
+		REX::INFO("[FG-GPU1] the swap chain is {} (format {}), the game renders {} (format {}): every frame is converted "
 				  "on the display GPU",
-			FormatName(a_displayFormat), static_cast<int>(a_displayFormat));
+			FormatName(a_displayFormat), static_cast<int>(a_displayFormat), FormatName(a_sourceFormat),
+			static_cast<int>(a_sourceFormat));
 	}
 
 	if (PlanUpscale()) {
-		if (FidelityFX::GetSingleton()->CreateUpscaler(a_device, renderWidth, renderHeight, displayWidth, displayHeight,
-				Upscaling::GetSingleton()->settings.debugLogging) &&
-			CreatePipeline(true)) {
+		if (!Storable(a_device, a_displayFormat) || !Storable(a_device, a_sourceFormat)) {
+			REX::ERROR("[FSR4] the display GPU cannot write format {} or {} from a shader; upscaling on the display GPU is off",
+				static_cast<int>(a_sourceFormat), static_cast<int>(a_displayFormat));
+		} else if (FidelityFX::GetSingleton()->CreateUpscaler(a_device, renderWidth, renderHeight, displayWidth,
+					   displayHeight, a_sourceFormat, Upscaling::GetSingleton()->settings.debugLogging) &&
+				   CreatePipeline(true)) {
 			planned = true;
 			converting = convert;
 			QueryPerformanceCounter(&statLastLog);
+			const std::string formatNote =
+				convert ? std::format(", composited in {}", FormatName(a_displayFormat)) :
+				a_sourceFormat != DXGI_FORMAT_R8G8B8A8_UNORM ?
+				          std::format(", native {}", FormatName(a_sourceFormat)) :
+				          std::string{};
 			REX::INFO("[FSR4] upscaling on the display GPU: FSR {} upscales to {}x{}, the game renders at most {}x{} ({}); "
 					  "the quality mode can be changed in game up to that{}",
 				FidelityFX::GetSingleton()->upscalerProvider, displayWidth, displayHeight, renderWidth, renderHeight,
-				kQualityName[maxQualityMode], convert ? std::format(", composited in {}", FormatName(a_displayFormat)) : std::string{});
+				kQualityName[maxQualityMode], formatNote);
 			return true;
 		}
 	}
@@ -242,10 +255,14 @@ bool SecondaryUpscale::PlanUpscale()
 bool SecondaryUpscale::CreateComputePipeline(const char* a_entry, winrt::com_ptr<ID3D12PipelineState>& a_pipeline)
 {
 	// The render size changes with the quality mode: it comes per frame in b0 (BlitConstants).
+	// BACKGROUND_QUANTIZE_INT matches the render GPU's Blit target precision (8-bit, 10-bit, or float).
 	const std::string displayW = std::to_string(displayWidth);
 	const std::string displayH = std::to_string(displayHeight);
+	const char* quantize = sourceFormat == DXGI_FORMAT_R10G10B10A2_UNORM   ? "1023" :
+	                       sourceFormat == DXGI_FORMAT_R16G16B16A16_FLOAT ? "0" :
+	                                                                        "255";
 	const D3D_SHADER_MACRO defines[] = { { "DISPLAY_WIDTH", displayW.c_str() }, { "DISPLAY_HEIGHT", displayH.c_str() },
-		{ nullptr, nullptr } };
+		{ "BACKGROUND_QUANTIZE_INT", quantize }, { nullptr, nullptr } };
 
 	winrt::com_ptr<ID3DBlob> shader;
 	winrt::com_ptr<ID3DBlob> errors;
@@ -282,34 +299,42 @@ bool SecondaryUpscale::CreatePipeline(bool a_upscale)
 	// A failed upscaling setup is followed by the conversion-only one: start from nothing.
 	rootSignature = nullptr;
 	pipeline = nullptr;
+	mappedPipeline = nullptr;
 	copyPipeline = nullptr;
 	descriptors = nullptr;
 	composite = nullptr;
 	for (auto& output : outputs)
 		output = nullptr;
+	for (auto& hudlessOut : hudlessOutputs)
+		hudlessOut = nullptr;
 
-	// One table per slot: t0-t2, u0.
+	// One table per slot: t0-t2, u0-u1.
 	D3D12_DESCRIPTOR_RANGE ranges[2]{};
 	ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
 	ranges[0].NumDescriptors = 3;
 	ranges[0].OffsetInDescriptorsFromTableStart = 0;
 	ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
-	ranges[1].NumDescriptors = 1;
+	ranges[1].NumDescriptors = 2;
 	ranges[1].OffsetInDescriptorsFromTableStart = 3;
 
-	D3D12_ROOT_PARAMETER parameters[2]{};
+	D3D12_ROOT_PARAMETER parameters[3]{};
 	parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
 	parameters[0].DescriptorTable.NumDescriptorRanges = 2;
 	parameters[0].DescriptorTable.pDescriptorRanges = ranges;
 	parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-	// b0: the frame's render size and the background scale (BlitConstants); Composite only.
+	// b0: the frame's render size and the background scale (BlitConstants); Composite / CompositeMapped.
 	parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
 	parameters[1].Constants.ShaderRegister = 0;
 	parameters[1].Constants.Num32BitValues = sizeof(BlitConstants) / sizeof(UINT);
 	parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+	// b1: FO4Isotope per-frame presentation mapping (IsotopePresentationMapping); CompositeMapped only.
+	parameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+	parameters[2].Constants.ShaderRegister = 1;
+	parameters[2].Constants.Num32BitValues = sizeof(IsotopePresentationMapping) / sizeof(UINT);
+	parameters[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
 	D3D12_ROOT_SIGNATURE_DESC rootDesc{};
-	rootDesc.NumParameters = 2;
+	rootDesc.NumParameters = 3;
 	rootDesc.pParameters = parameters;
 
 	winrt::com_ptr<ID3DBlob> serialized;
@@ -339,8 +364,8 @@ bool SecondaryUpscale::CreatePipeline(bool a_upscale)
 	descriptorSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
 	// FSR 4.1 outputs (one per slot: frame generation reads a frame's while the next is upscaled)
-	// and the composite. COMMON between uses, like the bridge's mirrors. The outputs stay RGBA8
-	// like the game's frames (frame generation is told so); the composite has the swap chain's
+	// and the composite. COMMON between uses, like the bridge's mirrors. The outputs keep the
+	// game's sourceFormat (frame generation is told so); the composite has the swap chain's
 	// format because it is copied into the back buffer.
 	D3D12_RESOURCE_DESC desc{};
 	desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -348,7 +373,7 @@ bool SecondaryUpscale::CreatePipeline(bool a_upscale)
 	desc.Height = displayHeight;
 	desc.DepthOrArraySize = 1;
 	desc.MipLevels = 1;
-	desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	desc.Format = sourceFormat;
 	desc.SampleDesc.Count = 1;
 	desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
 	desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
@@ -479,7 +504,7 @@ bool SecondaryUpscale::WriteFinishedDescriptors()
 	std::array<ID3D12Resource*, kSlots> finished{};
 	for (UINT slot = 0; slot < Slots(); ++slot)
 		finished[slot] = bridge->Mirror(finalLane, slot);
-	return WriteCopyDescriptors(finished, DXGI_FORMAT_R8G8B8A8_UNORM);
+	return WriteCopyDescriptors(finished, sourceFormat);
 }
 
 bool SecondaryUpscale::WriteCopyDescriptors(const std::array<ID3D12Resource*, kSlots>& a_finished, DXGI_FORMAT a_format)
@@ -506,6 +531,8 @@ bool SecondaryUpscale::WriteCopyDescriptors(const std::array<ID3D12Resource*, kS
 		uav.Format = displayFormat;
 		uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
 		device->CreateUnorderedAccessView(composite.get(), nullptr, &uav, handle);
+		handle.ptr += descriptorSize;
+		device->CreateUnorderedAccessView(nullptr, nullptr, &uav, handle);
 	}
 	return true;
 }
@@ -523,6 +550,77 @@ bool SecondaryUpscale::BindLanes(int a_sceneLane, int a_depthLane, int a_motionL
 	sceneLane = a_sceneLane;
 	depthLane = a_depthLane;
 	motionLane = a_motionLane;
+
+	ID3D12Resource* firstScene = bridge->Mirror(sceneLane, 0);
+	if (!firstScene) {
+		Fail("a lane has no mirror on the display GPU");
+		return false;
+	}
+	const DXGI_FORMAT actualSceneFormat = firstScene->GetDesc().Format;
+	if (actualSceneFormat != sceneFormat) {
+		if (!Storable(device.get(), actualSceneFormat)) {
+			Fail("the display GPU cannot write the scene lane's format from a shader");
+			return false;
+		}
+		sceneFormat = actualSceneFormat;
+		isotopeMapped = (sceneFormat == DXGI_FORMAT_R16G16B16A16_FLOAT && displayFormat == DXGI_FORMAT_R10G10B10A2_UNORM);
+
+		D3D12_HEAP_PROPERTIES defaultHeap{};
+		defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+		D3D12_RESOURCE_DESC outDesc{};
+		outDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		outDesc.Width = displayWidth;
+		outDesc.Height = displayHeight;
+		outDesc.DepthOrArraySize = 1;
+		outDesc.MipLevels = 1;
+		outDesc.Format = sceneFormat;
+		outDesc.SampleDesc.Count = 1;
+		outDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+		outDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+		for (UINT slot = 0; slot < Slots(); ++slot) {
+			outputs[slot] = nullptr;
+			const HRESULT hr = device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &outDesc,
+				D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(outputs[slot].put()));
+			if (FAILED(hr)) {
+				Fail("recreating FSR 4.1 output for the scene lane's format");
+				return false;
+			}
+			outputs[slot]->SetName(L"FG-GPU1 FSR 4.1 output (scene format)");
+		}
+
+		if (isotopeMapped) {
+			outDesc.Format = displayFormat;
+			for (UINT slot = 0; slot < Slots(); ++slot) {
+				hudlessOutputs[slot] = nullptr;
+				const HRESULT hr = device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &outDesc,
+					D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(hudlessOutputs[slot].put()));
+				if (FAILED(hr)) {
+					Fail("creating HDR10 PQ HUD-less output for frame generation");
+					return false;
+				}
+				hudlessOutputs[slot]->SetName(L"FG-GPU1 FSR 4.1 HUD-less output (display format)");
+			}
+			if (!CreateComputePipeline("CompositeMapped", mappedPipeline)) {
+				Fail("compiling SecondaryUpscaleCS.hlsl (CompositeMapped)");
+				return false;
+			}
+		}
+
+		// Recreate the FSR 4.1 upscaler context for the scene lane's true color space (e.g. FP16 linear HDR).
+		auto ffx = FidelityFX::GetSingleton();
+		ffx->DestroyUpscaler();
+		if (!ffx->CreateUpscaler(device.get(), renderWidth, renderHeight, displayWidth, displayHeight, sceneFormat,
+				Upscaling::GetSingleton()->settings.debugLogging)) {
+			Fail("recreating FSR 4.1 upscaler for the scene lane's format");
+			return false;
+		}
+		REX::INFO("[FSR4] scene lane is {} (format {}) while swap chain is {} (format {}): FSR 4.1 upscales in {}{}",
+			FormatName(sceneFormat), static_cast<int>(sceneFormat), FormatName(displayFormat),
+			static_cast<int>(displayFormat), FormatName(sceneFormat),
+			isotopeMapped ? "; CompositeMapped applies FO4Isotope's presentation mapping into HDR10 PQ" : "");
+	}
+
 	for (UINT slot = 0; slot < Slots(); ++slot) {
 		ID3D12Resource* scene = bridge->Mirror(sceneLane, slot);
 		ID3D12Resource* finished = bridge->Mirror(finalLane, slot);
@@ -541,7 +639,7 @@ bool SecondaryUpscale::BindLanes(int a_sceneLane, int a_depthLane, int a_motionL
 		ID3D12Resource* sources[3] = { scene, finished, outputs[slot].get() };
 		for (auto* source : sources) {
 			D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
-			srv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+			srv.Format = source->GetDesc().Format;
 			srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
 			srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 			srv.Texture2D.MipLevels = 1;
@@ -552,6 +650,8 @@ bool SecondaryUpscale::BindLanes(int a_sceneLane, int a_depthLane, int a_motionL
 		uav.Format = displayFormat;
 		uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
 		device->CreateUnorderedAccessView(composite.get(), nullptr, &uav, handle);
+		handle.ptr += descriptorSize;
+		device->CreateUnorderedAccessView(isotopeMapped ? hudlessOutputs[slot].get() : nullptr, nullptr, &uav, handle);
 	}
 	bound = true;
 	REX::INFO("[FSR4] lanes bound: scene, depth and motion vectors {}x{} -> FSR 4.1 {}x{}; the UI is composited over it",
@@ -704,7 +804,9 @@ bool SecondaryUpscale::TrySubmit(UINT a_slot)
 	dispatch.cameraFar = p.cameraFar;
 	dispatch.cameraFovAngleVertical = p.fovY;
 	dispatch.viewSpaceToMetersFactor = 0.01428222656f;
-	dispatch.flags = FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB;
+	dispatch.flags = sceneFormat == DXGI_FORMAT_R10G10B10A2_UNORM   ? FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_PQ :
+	                 sceneFormat == DXGI_FORMAT_R16G16B16A16_FLOAT ? 0 :
+	                                                                 FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB;
 
 	const auto rc = FidelityFX::GetSingleton()->DispatchUpscale(dispatch);
 
@@ -749,7 +851,7 @@ bool SecondaryUpscale::TrySubmit(UINT a_slot)
 }
 
 void SecondaryUpscale::RecordPresent(ID3D12GraphicsCommandList* a_list, UINT a_slot, bool a_upscaled,
-	ID3D12Resource* a_backBuffer)
+	ID3D12Resource* a_backBuffer, const IsotopePresentationMapping* a_isotopeMapping)
 {
 	if (!HasFinalMirror() || !a_list || !a_backBuffer || a_slot >= kSlots)
 		return;
@@ -767,7 +869,62 @@ void SecondaryUpscale::RecordPresent(ID3D12GraphicsCommandList* a_list, UINT a_s
 	if (queryHeap)
 		a_list->EndQuery(queryHeap.get(), D3D12_QUERY_TYPE_TIMESTAMP, a_slot * kMarks + kMarkPresentBegin);
 
-	if (compositeUi) {
+	if (compositeUi && isotopeMapped && mappedPipeline) {
+		ID3D12Resource* scene = bridge->Mirror(sceneLane, a_slot);
+		ID3D12Resource* output = outputs[a_slot].get();
+		ID3D12Resource* hudlessOut = hudlessOutputs[a_slot].get();
+		const D3D12_RESOURCE_BARRIER before[5] = {
+			Transition(scene, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+			Transition(finished, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+			Transition(output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+			Transition(composite.get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+			Transition(hudlessOut, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+		};
+		a_list->ResourceBarrier(5, before);
+
+		ID3D12DescriptorHeap* heaps[] = { descriptors.get() };
+		a_list->SetDescriptorHeaps(1, heaps);
+		a_list->SetComputeRootSignature(rootSignature.get());
+		a_list->SetPipelineState(mappedPipeline.get());
+		D3D12_GPU_DESCRIPTOR_HANDLE table = descriptors->GetGPUDescriptorHandleForHeapStart();
+		table.ptr += static_cast<UINT64>(a_slot * kDescriptorsPerSlot) * descriptorSize;
+		a_list->SetComputeRootDescriptorTable(0, table);
+		const BlitConstants constants = MakeBlitConstants(params[a_slot].renderWidth, params[a_slot].renderHeight,
+			displayWidth, displayHeight);
+		a_list->SetComputeRoot32BitConstants(1, sizeof(BlitConstants) / sizeof(UINT), &constants, 0);
+		IsotopePresentationMapping mapping{};
+		if (a_isotopeMapping) {
+			mapping = *a_isotopeMapping;
+		} else {
+			mapping.width = displayWidth;
+			mapping.height = displayHeight;
+			mapping.mode = 3;
+			mapping.uiPaperWhiteNits = 250.0f;
+			mapping.sceneReferenceWhiteNits = 203.0f;
+			mapping.displayPeakNits = 1000.0f;
+			mapping.sharedUiEncoded = 0;
+			mapping.assumedContent = 1;
+			mapping.armorPeakUiRelative = 0.0f;
+		}
+		a_list->SetComputeRoot32BitConstants(2, sizeof(IsotopePresentationMapping) / sizeof(UINT), &mapping, 0);
+		a_list->Dispatch((displayWidth + 7) / 8, (displayHeight + 7) / 8, 1);
+
+		const D3D12_RESOURCE_BARRIER after[6] = {
+			Transition(scene, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
+			Transition(finished, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
+			Transition(output, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
+			Transition(hudlessOut, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
+			Transition(composite.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+			Transition(a_backBuffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST)
+		};
+		a_list->ResourceBarrier(6, after);
+		a_list->CopyResource(a_backBuffer, composite.get());
+		const D3D12_RESOURCE_BARRIER done[2] = {
+			Transition(composite.get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
+			Transition(a_backBuffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)
+		};
+		a_list->ResourceBarrier(2, done);
+	} else if (compositeUi) {
 		ID3D12Resource* scene = bridge->Mirror(sceneLane, a_slot);
 		ID3D12Resource* output = outputs[a_slot].get();
 		const D3D12_RESOURCE_BARRIER before[4] = {
@@ -871,7 +1028,9 @@ void SecondaryUpscale::RecordCopyThroughComposite(ID3D12GraphicsCommandList* a_l
 
 ID3D12Resource* SecondaryUpscale::Output(UINT a_slot) const noexcept
 {
-	return a_slot < kSlots ? outputs[a_slot].get() : nullptr;
+	if (a_slot >= kSlots)
+		return nullptr;
+	return isotopeMapped ? hudlessOutputs[a_slot].get() : outputs[a_slot].get();
 }
 
 void SecondaryUpscale::EndFrame(UINT a_slot, bool a_upscaled)

@@ -80,9 +80,12 @@ public:
 	ffx::Context frameGenContext{};
 	HWND window = nullptr;
 	// The swap chain's real format, read from its back buffer after creation (an HDR add-on may have
-	// changed it from the game's RGBA8). Frame generation is created with it.
+	// changed it from the game's format). Frame generation is created with it.
 	DXGI_FORMAT displayFormat = DXGI_FORMAT_UNKNOWN;
-	// Frame generation knows the RGBA8 HUD-less frame's format: SDK 2.4 is told it, SDK 1.1.4 assumes
+	// The format the game renders into its frame buffer and HUD-less copy (RGBA8 in SDR / ReShade
+	// AutoHDR, R10G10B10A2_UNORM or R16G16B16A16_FLOAT with native HDR mods such as FO4Isotope).
+	DXGI_FORMAT sourceFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+	// Frame generation knows the HUD-less frame's format: SDK 2.4 is told it, SDK 1.1.4 assumes
 	// the back buffer's. False with 1.1.4 under a back buffer of another format (HDR add-on); frame
 	// generation then stays off (DX12SwapChain::Present), because giving FFX no HUD-less frame
 	// instead leaves it without a scene (black screen, found on test/mv-freeze-hud-bars).
@@ -148,7 +151,8 @@ public:
 	// FSR 4.x upscaler on a_device for a_render -> a_display. Only the SDK 2.4 runtime, and only an
 	// FSR 4 provider: false (logged) when the runtime, GPU or driver does not offer one.
 	bool CreateUpscaler(ID3D12Device* a_device, uint32_t a_renderWidth, uint32_t a_renderHeight, uint32_t a_displayWidth,
-		uint32_t a_displayHeight, bool a_debugChecking);
+		uint32_t a_displayHeight, DXGI_FORMAT a_sourceFormat, bool a_debugChecking);
+	void DestroyUpscaler();
 	ffx::ReturnCode DispatchUpscale(ffx::DispatchDescUpscale& a_dispatch);
 
 	// The world camera's vertical field of view in radians (FSR upscaling and frame generation).

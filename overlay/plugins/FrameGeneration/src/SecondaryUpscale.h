@@ -43,6 +43,8 @@
 
 #include "FrameSlots.h"
 
+struct IsotopePresentationMapping;
+
 class SecondaryUpscale
 {
 public:
@@ -63,7 +65,7 @@ public:
 	// format the game asked for. When it is not RGBA8 and upscaling is not set up, the conversion
 	// pass is set up on its own (Converting()).
 	bool Initialize(ID3D12Device* a_device, ID3D12CommandQueue* a_queue, UINT a_displayWidth, UINT a_displayHeight,
-		DXGI_FORMAT a_displayFormat);
+		DXGI_FORMAT a_displayFormat, DXGI_FORMAT a_sourceFormat);
 
 	// Single-GPU mode, at swap-chain creation, when the back buffers (a_displayFormat) are not the
 	// format the game renders (a_sourceFormat): sets up the conversion pass on the game's GPU for
@@ -140,7 +142,10 @@ public:
 	bool FinishSubmit(UINT a_slot);
 	// On the frame's direct list: the composite (a_upscaled) or a copy of the finished frame into
 	// the back buffer (PRESENT before and after); converted to the swap chain's format if needed.
-	void RecordPresent(ID3D12GraphicsCommandList* a_list, UINT a_slot, bool a_upscaled, ID3D12Resource* a_backBuffer);
+	// When an HDR presentation proxy (e.g. FO4Isotope) renders FP16 into kFrameBuffer and converts
+	// to R10G10B10A2 PQ at Present, a_isotopeMapping carries its per-frame mapping constants.
+	void RecordPresent(ID3D12GraphicsCommandList* a_list, UINT a_slot, bool a_upscaled, ID3D12Resource* a_backBuffer,
+		const IsotopePresentationMapping* a_isotopeMapping = nullptr);
 	// The FSR 4.1 result of a_slot: the UI-free frame for frame generation.
 	[[nodiscard]] ID3D12Resource* Output(UINT a_slot) const noexcept;
 	// After the frame's list was executed.
@@ -157,7 +162,7 @@ private:
 	static constexpr UINT kMarkPresentBegin = 2;
 	static constexpr UINT kMarkPresentEnd = 3;
 	static constexpr UINT kMarks = 4;
-	static constexpr UINT kDescriptorsPerSlot = 4;  // t0 scene, t1 finished frame, t2 FSR output, u0 composite
+	static constexpr UINT kDescriptorsPerSlot = 5;  // t0 scene, t1 finished frame, t2 FSR output, u0 composite, u1 hudless output
 
 	struct FrameParams
 	{
@@ -193,6 +198,8 @@ private:
 	bool bound = false;
 	std::atomic<bool> failed{ false };  // set by the display side, read by the game thread too (Ready, ReadyFor)
 	DXGI_FORMAT displayFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+	DXGI_FORMAT sceneFormat = DXGI_FORMAT_R8G8B8A8_UNORM;  // kFrameBuffer's format (may be FP16 under FO4Isotope)
+	bool isotopeMapped = false;  // FP16 scene upscaled by FSR 4.1 -> mapped to R10G10B10A2 PQ in CompositeMapped
 
 	// Single-GPU conversion: the game's finished frames on the same device, bound by SetLocalFrames.
 	bool local = false;
@@ -218,13 +225,15 @@ private:
 	winrt::com_ptr<ID3D12Device> device;
 	ID3D12CommandQueue* queue = nullptr;  // the FFX game queue, not owned
 
-	std::array<winrt::com_ptr<ID3D12Resource>, kSlots> outputs;  // FSR 4.1 results (UI-free, display size)
-	winrt::com_ptr<ID3D12Resource> composite;                    // UI over the FSR 4.1 result, copied to the back buffer
-	                                                             // (display format)
+	std::array<winrt::com_ptr<ID3D12Resource>, kSlots> outputs;         // FSR 4.1 results (sceneFormat, display size)
+	std::array<winrt::com_ptr<ID3D12Resource>, kSlots> hudlessOutputs;  // PQ-mapped FSR 4.1 results for FFX FG (displayFormat, isotopeMapped)
+	winrt::com_ptr<ID3D12Resource> composite;                           // UI over the FSR 4.1 result, copied to the back buffer
+	                                                                    // (display format)
 
 	winrt::com_ptr<ID3D12RootSignature> rootSignature;
-	winrt::com_ptr<ID3D12PipelineState> pipeline;      // Composite (upscaling only)
-	winrt::com_ptr<ID3D12PipelineState> copyPipeline;  // Copy: finished frame -> composite (non-RGBA8 swap chain)
+	winrt::com_ptr<ID3D12PipelineState> pipeline;        // Composite (upscaling only)
+	winrt::com_ptr<ID3D12PipelineState> mappedPipeline;  // CompositeMapped (FP16 scene -> PQ HDR10 back buffer)
+	winrt::com_ptr<ID3D12PipelineState> copyPipeline;    // Copy: finished frame -> composite (non-matching swap chain)
 	winrt::com_ptr<ID3D12DescriptorHeap> descriptors;
 	UINT descriptorSize = 0;
 

@@ -68,8 +68,10 @@ bool UITiles::Initialize(ID3D11Device* a_device, ID3D11Texture2D* a_background, 
 		return false;
 	}
 
+	D3D11_TEXTURE2D_DESC bgDesc{};
+	a_background->GetDesc(&bgDesc);
 	D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
-	srvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	srvDesc.Format = bgDesc.Format;
 	srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
 	srvDesc.Texture2D.MipLevels = 1;
 	HRESULT hr = a_device->CreateShaderResourceView(a_background, &srvDesc, backgroundSRV.put());

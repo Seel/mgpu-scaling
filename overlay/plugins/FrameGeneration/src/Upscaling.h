@@ -93,19 +93,24 @@ public:
 	void LatchLaneExtent();
 	// PostDisplay copied this frame's scene for the second GPU (per frameIndex, cleared at Present).
 	bool frameUpscaled[kMaxFrameSlots] = {};
+	// FO4Isotope's presentationProxyDomain at PostDisplay (0=unknown, 1=vanillaSdr, 2=linear709, 3=linear2020, 4=sRGB, 5=gamma22).
+	uint32_t frameSceneDomain[kMaxFrameSlots] = {};
 	// Render GPU: the full-size frame buffer is filled from the scene before the UI is drawn.
 	Texture2D* sceneBlitTarget = nullptr;
 	ID3D11ComputeShader* sceneBlitCS = nullptr;
 	winrt::com_ptr<ID3D11Buffer> sceneBlitConstants;  // SecondaryUpscale::BlitConstants (b0), for the extent below
 	UINT sceneBlitConstantsWidth = 0;
 	UINT sceneBlitConstantsHeight = 0;
-	bool CreateSceneBlit();
+	bool CreateSceneBlit(DXGI_FORMAT a_format);
 	void FillFrameBufferFromScene(ID3D11DeviceContext* a_context, ID3D11Resource* a_frameBuffer, UINT a_width, UINT a_height);
 
 	bool highFPSPhysicsFixLoaded = false;
 
 	FrameGenType activeFrameGenType = FrameGenType::kFSR3;
 	bool d3d12Interop = false;
+	// Single GPU with frame generation off at start (DX11Hooks::Install): no proxy, no frame-generation hooks,
+	// only the upscaler runs. Fixed for the session.
+	bool plainSingleGPU = false;
 	double refreshRate = 0.0f;
 
 	// One per frame in flight (DX12SwapChain::frameSlots), indexed by frameIndex.

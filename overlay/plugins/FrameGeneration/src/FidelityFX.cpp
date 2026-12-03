@@ -57,9 +57,27 @@ namespace
 	std::atomic<uint64_t> callbackOk{ 0 };
 	std::atomic<uint64_t> callbackFailed{ 0 };
 	std::atomic<uint32_t> callbackLastError{ 0 };
+	// On RX 9060 XT, FSR 4.0.2 ML FG with HDR+PQ enabled starves FSR 4.1.2 (~4.4 ms -> ~13.6 ms).
+	// R10G10B10A2_UNORM PQ is already a [0, 1] perceptual curve like sRGB (matching the fast
+	// ReShade AutoHDR path where FFX FG ran without the HDR flag and with transferFunction=sRGB).
+	std::atomic<bool> fgUsePqSrgbFastPath{ false };
 
 	ffxReturnCode_t FrameGenerationCallback(ffxDispatchDescFrameGeneration* a_params, void* a_userCtx)
 	{
+		if (a_params) {
+			const uint32_t incomingTransfer = a_params->backbufferTransferFunction;
+			const bool overridePq = fgUsePqSrgbFastPath.load(std::memory_order_relaxed) &&
+			                        incomingTransfer == FFX_API_BACKBUFFER_TRANSFER_FUNCTION_PQ;
+			if (overridePq)
+				a_params->backbufferTransferFunction = FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB;
+
+			static std::atomic<bool> loggedTransfer{ false };
+			if (!loggedTransfer.exchange(true, std::memory_order_relaxed)) {
+				REX::INFO("[FSR] frame generation first dispatch: transferFunction={} -> {} (0=sRGB, 1=PQ, 2=scRGB), luminance=[{:.1f}, {:.1f}]",
+					incomingTransfer, a_params->backbufferTransferFunction,
+					a_params->minMaxLuminance[0], a_params->minMaxLuminance[1]);
+			}
+		}
 		const ffxReturnCode_t rc = ffxModule.Dispatch(reinterpret_cast<ffxContext*>(a_userCtx), &a_params->header);
 		if (rc == FFX_API_RETURN_OK) {
 			callbackOk.fetch_add(1, std::memory_order_relaxed);
@@ -360,6 +378,7 @@ bool FidelityFX::CreateContexts(IDXGIFactory5* a_dxgiFactory, DXGI_SWAP_CHAIN_DE
 	// back buffers from the real one, so frame generation and everything that writes the back
 	// buffer must use this format, not the one the game asked for. GetDesc1 cannot tell: ReShade
 	// reports the requested format when an add-on changed it. The back buffer itself can.
+	sourceFormat = a_desc->Format;
 	displayFormat = a_desc->Format;
 	winrt::com_ptr<ID3D12Resource> backBuffer;
 	if (SUCCEEDED((*a_swapChain)->GetBuffer(0, IID_PPV_ARGS(backBuffer.put()))) && backBuffer) {
@@ -369,27 +388,35 @@ bool FidelityFX::CreateContexts(IDXGIFactory5* a_dxgiFactory, DXGI_SWAP_CHAIN_DE
 	} else {
 		REX::WARN("[FSR] could not read the swap chain's back buffer; assuming format {}", static_cast<int>(displayFormat));
 	}
-	// The HUD-less copy is RGBA8 (see the hudless descriptor below); only SDK 2.4 can be told so.
-	hudlessFormatKnown = sdk24 || displayFormat == DXGI_FORMAT_R8G8B8A8_UNORM;
-	if (displayFormat != a_desc->Format) {
+	// The HUD-less copy uses sourceFormat (see the hudless descriptor below); only SDK 2.4 can be told
+	// when it differs from displayFormat.
+	hudlessFormatKnown = sdk24 || displayFormat == sourceFormat;
+	if (displayFormat != sourceFormat) {
 		REX::WARN("[FSR] the swap chain was created as format {} but is format {} (an HDR add-on such as ReShade's AutoHDR "
 				  "changed it); frame generation and everything this plugin writes into the back buffers follow it. Change "
 				  "HDR settings only with the game closed",
-			static_cast<int>(a_desc->Format), static_cast<int>(displayFormat));
+			static_cast<int>(sourceFormat), static_cast<int>(displayFormat));
 		if (!hudlessFormatKnown)
-			REX::ERROR("[FSR] {} cannot be told that the UI-free frame stays RGBA8 under a format {} back buffer, so frame "
+			REX::ERROR("[FSR] {} cannot be told that the UI-free frame stays format {} under a format {} back buffer, so frame "
 					   "generation stays off this session (frames are shown as rendered). Use iFSRRuntime = 1 with HDR "
 					   "add-ons",
-				RuntimeName(), static_cast<int>(displayFormat));
+				RuntimeName(), static_cast<int>(sourceFormat), static_cast<int>(displayFormat));
 	}
+
+	// Only enable FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE for linear floating-point scRGB
+	// back buffers. R10G10B10A2_UNORM PQ is already a [0, 1] perceptual UNORM curve; enabling HDR+PQ
+	// on FSR 4.0.2 ML FG caused ~3x GPU contention with FSR 4.1.2 on the RX 9060 XT (4.4 -> 13.6 ms),
+	// whereas treating PQ UNORM like sRGB matches the fast ReShade AutoHDR path.
+	const bool linearHdrBackBuffer = displayFormat == DXGI_FORMAT_R16G16B16A16_FLOAT;
+	fgUsePqSrgbFastPath.store(displayFormat == DXGI_FORMAT_R10G10B10A2_UNORM, std::memory_order_relaxed);
 
 	// ---- frame generation
 	ffx::CreateContextDescFrameGeneration createFg{};
 	createFg.displaySize = { a_desc->Width, a_desc->Height };
 	createFg.maxRenderSize = createFg.displaySize;
 	createFg.flags = FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT;
-	// SDR content in whatever container the swap chain has: HDR is applied after frame generation
-	// (ReShade at the real Present), so FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE stays off.
+	if (linearHdrBackBuffer)
+		createFg.flags |= FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE;
 	createFg.backBufferFormat = ffxApiGetSurfaceFormatDX12(displayFormat);
 
 	ffx::CreateBackendDX12Desc backend{};
@@ -405,11 +432,11 @@ bool FidelityFX::CreateContexts(IDXGIFactory5* a_dxgiFactory, DXGI_SWAP_CHAIN_DE
 		ffx::CreateContextDescFrameGenerationVersion version{};
 		version.version = FFX_FRAMEGENERATION_VERSION;
 
-		// The HUD-less copy is always RGBA8 (Upscaling::CreateFrameGenerationResources, and the FSR 4.1
+		// The HUD-less copy uses sourceFormat (Upscaling::CreateFrameGenerationResources, and the FSR 4.1
 		// output on the second GPU). Declare it when the back buffer is something else, e.g. BGRA8 or
 		// the 10-bit/16-bit format of an HDR add-on.
 		ffx::CreateContextDescFrameGenerationHudless hudless{};
-		hudless.hudlessBackBufferFormat = ffxApiGetSurfaceFormatDX12(DXGI_FORMAT_R8G8B8A8_UNORM);
+		hudless.hudlessBackBufferFormat = ffxApiGetSurfaceFormatDX12(sourceFormat);
 		const bool declareHudless = hudless.hudlessBackBufferFormat != createFg.backBufferFormat;
 
 		ffx::CreateContextDescOverrideVersion pin{};
@@ -457,7 +484,7 @@ void FidelityFX::DestroyContexts(IDXGISwapChain4** a_swapChain)
 }
 
 bool FidelityFX::CreateUpscaler(ID3D12Device* a_device, uint32_t a_renderWidth, uint32_t a_renderHeight,
-	uint32_t a_displayWidth, uint32_t a_displayHeight, bool a_debugChecking)
+	uint32_t a_displayWidth, uint32_t a_displayHeight, DXGI_FORMAT a_sourceFormat, bool a_debugChecking)
 {
 	if (runtime != Runtime::kSDK24) {
 		REX::ERROR("[FSR4] FSR 4.1 upscaling needs the FSR SDK 2.4 runtime (iFSRRuntime = 1); this session runs {}",
@@ -483,11 +510,13 @@ bool FidelityFX::CreateUpscaler(ID3D12Device* a_device, uint32_t a_renderWidth, 
 		return false;
 	}
 
-	// Fallout 4's frame is upscaled after its imagespace, i.e. tonemapped LDR in a UNORM target:
-	// perceptual colour. Depth is 0 at the near plane (not inverted), motion vectors are at render
-	// resolution and carry no jitter (the same flags the upscaler uses for FSR 3.1).
+	// Fallout 4's frame is upscaled after its imagespace: perceptual UNORM (sRGB for RGBA8, PQ for
+	// native HDR10 R10G10B10A2_UNORM) or linear float HDR (scRGB R16G16B16A16_FLOAT). Depth is 0 at the
+	// near plane (not inverted), motion vectors are at render resolution and carry no jitter.
+	const bool linearHdr = a_sourceFormat == DXGI_FORMAT_R16G16B16A16_FLOAT;
 	ffx::CreateContextDescUpscale create{};
-	create.flags = FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE | FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
+	create.flags = (linearHdr ? FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE : FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE) |
+	               FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
 	if (a_debugChecking)
 		create.flags |= FFX_UPSCALE_ENABLE_DEBUG_CHECKING;
 	create.maxRenderSize = { a_renderWidth, a_renderHeight };
@@ -515,12 +544,22 @@ bool FidelityFX::CreateUpscaler(ID3D12Device* a_device, uint32_t a_renderWidth, 
 	ffx::QueryDescUpscaleGetGPUMemoryUsage memoryQuery{};
 	memoryQuery.gpuMemoryUsageUpscaler = &memory;
 	const bool haveMemory = ffxm::Query(upscaleContext, memoryQuery) == ffx::ReturnCode::Ok;
-	REX::INFO("[FSR4] upscaler {} on the display GPU: {}x{} -> {}x{}{}{}", upscalerProvider, a_renderWidth, a_renderHeight,
-		a_displayWidth, a_displayHeight,
+	const char* colorSpaceLabel = linearHdr ? "scRGB HDR" :
+	                              a_sourceFormat == DXGI_FORMAT_R10G10B10A2_UNORM ? "HDR10 PQ" : "sRGB";
+	REX::INFO("[FSR4] upscaler {} on the display GPU: {}x{} -> {}x{} ({}){}{}", upscalerProvider, a_renderWidth,
+		a_renderHeight, a_displayWidth, a_displayHeight, colorSpaceLabel,
 		haveMemory ? std::format(", {:.1f} MB", static_cast<double>(memory.totalUsageInBytes) / (1024.0 * 1024.0)) : std::string{},
 		a_debugChecking ? ", API checks on (bEnableDebugLogging)" : "");
 	LogModule(kUpscalerDll);
 	return true;
+}
+
+void FidelityFX::DestroyUpscaler()
+{
+	if (upscaleContext) {
+		ffxModule.DestroyContext(&upscaleContext, nullptr);
+		upscaleContext = nullptr;
+	}
 }
 
 ffx::ReturnCode FidelityFX::DispatchUpscale(ffx::DispatchDescUpscale& a_dispatch)
@@ -707,17 +746,18 @@ void FidelityFX::Present(const FrameInputs& a_inputs)
 	// composited back buffer instead: the UI difference is then zero, no UI is extracted, and the
 	// HUD is interpolated together with the scene, which is what the switch means on one GPU.
 	if (useFrameGeneration && !a_inputs.sendHudlessFrame) {
-		// FFX was told the UI-free input is RGBA8 (CreateContextDescFrameGenerationHudless, when the
-		// back buffer is another format) and a plain copy can only land in a matching format, so the
-		// stand-in works while the back buffer really is RGBA8. Under an HDR add-on it does not:
+		// FFX was told the UI-free input uses swapChainDesc.Format (CreateContextDescFrameGenerationHudless,
+		// when the back buffer is another format) and a plain copy can only land in a matching format, so the
+		// stand-in works while the back buffer matches the game's format. Under an HDR add-on it does not:
 		// show the composed frame without generation rather than a black screen.
-		if (dx12SwapChain->displayFormat != DXGI_FORMAT_R8G8B8A8_UNORM) {
+		if (dx12SwapChain->displayFormat != dx12SwapChain->swapChainDesc.Format) {
 			static bool warned = false;
 			if (!warned) {
 				warned = true;
-				REX::WARN("[FSR] bSendHudlessFrame = 0 (test branch) needs an RGBA8 back buffer, this one is format {}; "
-						  "frame generation stays off while the switch is 0 (disable ReShade's AutoHDR to run the test)",
-					static_cast<int>(dx12SwapChain->displayFormat));
+				REX::WARN("[FSR] bSendHudlessFrame = 0 (test branch) needs the back buffer to match the game's format ({}), "
+						  "this one is format {}; frame generation stays off while the switch is 0 (disable ReShade's AutoHDR "
+						  "to run the test)",
+					static_cast<int>(dx12SwapChain->swapChainDesc.Format), static_cast<int>(dx12SwapChain->displayFormat));
 			}
 			useFrameGeneration = false;
 		} else if (ID3D12Resource* standIn = a_inputs.backBuffer ? dx12SwapChain->HudlessStandInFor(a_inputs.slot) : nullptr) {

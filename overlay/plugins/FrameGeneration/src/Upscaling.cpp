@@ -240,6 +240,13 @@ void Upscaling::PostPostLoad()
 	else
 		REX::INFO("[Frame Generation] HighFPSPhysicsFix.dll is not loaded");
 
+	// Plain single-GPU mode: these hooks only feed frame generation (UI-free capture, depth and motion-vector
+	// copies) or work around the proxy (WindowSizeChanged); the game keeps its own render path.
+	if (plainSingleGPU) {
+		REX::INFO("[Frame Generation] plain single-GPU mode: frame-generation render hooks not installed");
+		return;
+	}
+
 	InstallHooks();
 }
 
@@ -279,6 +286,29 @@ void Upscaling::CreateFrameGenerationResources()
 	int depthLane = -1;
 	int motionLane = -1;
 
+	// Query kFrameBuffer's actual texture format: under native HDR mods that wrap the swap chain with
+	// an FP16 proxy (e.g. FO4Isotope's PresentationSwapChain), kFrameBuffer is R16G16B16A16_FLOAT while
+	// swapChainDesc.Format is R10G10B10A2_UNORM. HUDLessBufferShared and sceneBlitTarget must match
+	// kFrameBuffer so CopySubresourceRegion / CopyResource never silently drop due to format mismatch.
+	DXGI_FORMAT frameBufferFormat = dx12SwapChain->swapChainDesc.Format;
+	{
+		auto& frameBuffer = rendererData->renderTargets[(uint)RenderTarget::kFrameBuffer];
+		if (frameBuffer.rtView) {
+			winrt::com_ptr<ID3D11Resource> fbRes;
+			reinterpret_cast<ID3D11RenderTargetView*>(frameBuffer.rtView)->GetResource(fbRes.put());
+			winrt::com_ptr<ID3D11Texture2D> fbTex;
+			if (fbRes && SUCCEEDED(fbRes->QueryInterface(IID_PPV_ARGS(fbTex.put())))) {
+				D3D11_TEXTURE2D_DESC fbDesc{};
+				fbTex->GetDesc(&fbDesc);
+				if (fbDesc.Format != DXGI_FORMAT_UNKNOWN)
+					frameBufferFormat = fbDesc.Format;
+			}
+		}
+	}
+	if (frameBufferFormat != dx12SwapChain->swapChainDesc.Format)
+		REX::INFO("[FG] kFrameBuffer is format {} while the swap chain is format {} (HDR presentation proxy detected)",
+			static_cast<int>(frameBufferFormat), static_cast<int>(dx12SwapChain->swapChainDesc.Format));
+
 	for (UINT index = 0; index < dx12SwapChain->frameSlots; index++) {
 		D3D11_TEXTURE2D_DESC texDesc{};
 		D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
@@ -297,8 +327,8 @@ void Upscaling::CreateFrameGenerationResources()
 
 		texDesc.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
 
-		// Force RGBA8 for shared buffer — FSR3 requires it
-		texDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		// Match kFrameBuffer's actual format so CopySubresourceRegion from kFrameBuffer always succeeds.
+		texDesc.Format = frameBufferFormat;
 		srvDesc.Format = texDesc.Format;
 		rtvDesc.Format = texDesc.Format;
 		uavDesc.Format = texDesc.Format;
@@ -497,7 +527,7 @@ void Upscaling::CreateFrameGenerationResources()
 		                   secondaryUpscale->BindLanes(sceneLane, depthLane, motionLane);
 		if (!bound)
 			secondaryUpscale->Fail("the scene, depth and motion-vector lanes could not be set up");
-		else if (!CreateSceneBlit())
+		else if (!CreateSceneBlit(frameBufferFormat))
 			secondaryUpscale->Fail("SecondaryUpscaleCS.hlsl (Blit) did not compile on the render GPU");
 	}
 	if (dx12SwapChain->secondaryGPU && dx12SwapChain->swapChain && !hudlessActive) {
@@ -598,6 +628,11 @@ void Upscaling::SetupHalfResDepthMV(UINT a_width, UINT a_height)
 
 void Upscaling::PreAlpha()
 {
+	// Its copy only feeds PostAlpha, which does nothing without the proxy (a full-size RGBA16F copy per frame
+	// for nothing otherwise).
+	if (!d3d12Interop)
+		return;
+
 	auto rendererData = RE::BSGraphics::GetRendererData();
 	auto context = reinterpret_cast<ID3D11DeviceContext*>(rendererData->context);
 
@@ -1057,12 +1092,22 @@ void Upscaling::PostDisplay(float a_preWidthRatio, float a_preHeightRatio)
 		if (frame.captured)
 			return;  // once per frame: the frame buffer now holds the stretch, not the scene
 		frameUpscaled[fi] = false;
+		frameSceneDomain[fi] = 0;
 		LatchLaneExtent();
 		// Rendered for upscaling at a size the lanes hold (the extent is that size then).
 		const bool canBlit = sceneBlitCS && sceneBlitTarget;
 		const bool scaled = frame.valid && frame.active && frame.width == extentWidth && frame.height == extentHeight;
 		if (scaled) {
 			frame.captured = true;
+			{
+				using PFN_GetProxyDomain = std::uint32_t (*)() noexcept;
+				static const PFN_GetProxyDomain getProxyDomain = []() -> PFN_GetProxyDomain {
+					HMODULE mod = GetModuleHandleA("FO4Isotope.dll");
+					return mod ? reinterpret_cast<PFN_GetProxyDomain>(GetProcAddress(mod, "FO4Isotope_GetProxyColorDomain")) : nullptr;
+				}();
+				if (getProxyDomain)
+					frameSceneDomain[fi] = getProxyDomain();
+			}
 			const D3D11_BOX box{ 0, 0, 0, extentWidth, extentHeight, 1 };
 			context->CopySubresourceRegion(HUDLessBufferShared[fi]->resource.get(), 0, 0, 0, 0, swapChainResource.get(), 0, &box);
 			frameUpscaled[fi] = canBlit && SecondaryUpscale::GetSingleton()->Ready();
@@ -1131,11 +1176,16 @@ void Upscaling::PostDisplay(float a_preWidthRatio, float a_preHeightRatio)
 	dx12SwapChain->TransferEarlyLanes(CrossAdapterBridge::LaneTiming::kHudless);
 }
 
-bool Upscaling::CreateSceneBlit()
+bool Upscaling::CreateSceneBlit(DXGI_FORMAT a_format)
 {
 	auto dx12SwapChain = DX12SwapChain::GetSingleton();
-	if (dx12SwapChain->swapChainDesc.Format != DXGI_FORMAT_R8G8B8A8_UNORM)
+	const DXGI_FORMAT format = a_format;
+	if (format != DXGI_FORMAT_R8G8B8A8_UNORM &&
+		format != DXGI_FORMAT_R10G10B10A2_UNORM &&
+		format != DXGI_FORMAT_R16G16B16A16_FLOAT) {
+		REX::ERROR("[FSR4] CreateSceneBlit: unsupported frame buffer format {}", static_cast<int>(format));
 		return false;
+	}
 
 	// The render size comes per frame in b0 (the quality mode can change in game).
 	const std::string displayW = std::to_string(dx12SwapChain->swapChainDesc.Width);
@@ -1165,7 +1215,7 @@ bool Upscaling::CreateSceneBlit()
 	desc.Height = dx12SwapChain->swapChainDesc.Height;
 	desc.MipLevels = 1;
 	desc.ArraySize = 1;
-	desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	desc.Format = format;
 	desc.SampleDesc.Count = 1;
 	desc.Usage = D3D11_USAGE_DEFAULT;
 	desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;

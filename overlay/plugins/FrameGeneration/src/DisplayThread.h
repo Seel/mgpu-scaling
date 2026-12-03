@@ -37,6 +37,24 @@
 #include "CrossAdapterBridge.h"
 #include "FidelityFX.h"
 
+// Layout-identical to fo4hdr::CompositionConstants (48 bytes) exported by FO4Isotope_GetLastPresentationMapping.
+struct IsotopePresentationMapping
+{
+	UINT width = 0;
+	UINT height = 0;
+	UINT mode = 0;
+	float uiPaperWhiteNits = 250.0f;
+	float sceneReferenceWhiteNits = 203.0f;
+	float displayPeakNits = 1000.0f;
+	UINT reserved0 = 0;
+	UINT reserved1 = 0;
+	UINT reserved2 = 0;
+	UINT sharedUiEncoded = 0;
+	UINT assumedContent = 0;
+	float armorPeakUiRelative = 0.0f;
+};
+static_assert(sizeof(IsotopePresentationMapping) == 48);
+
 // One game frame's display-GPU half, as the game thread hands it over at its Present.
 struct FramePacket
 {
@@ -54,6 +72,8 @@ struct FramePacket
 	bool wantFrameGeneration = false;  // the game's state allows it (the display side adds its own checks)
 	float upscaleJitterX = 0.0f;       // the upscaler's jitter for this frame (render pixels)
 	float upscaleJitterY = 0.0f;
+	bool hasIsotopeMapping = false;    // FO4Isotope_GetLastPresentationMapping populated isotopeMapping
+	IsotopePresentationMapping isotopeMapping{};
 	FidelityFX::FrameInputs ffx{};     // the game-state part (FidelityFX::CaptureGameState)
 };
 
