@@ -57,26 +57,13 @@ namespace
 	std::atomic<uint64_t> callbackOk{ 0 };
 	std::atomic<uint64_t> callbackFailed{ 0 };
 	std::atomic<uint32_t> callbackLastError{ 0 };
-	// On RX 9060 XT, FSR 4.0.2 ML FG with HDR+PQ enabled starves FSR 4.1.2 (~4.4 ms -> ~13.6 ms).
-	// R10G10B10A2_UNORM PQ is already a [0, 1] perceptual curve like sRGB (matching the fast
-	// ReShade AutoHDR path where FFX FG ran without the HDR flag and with transferFunction=sRGB).
-	std::atomic<bool> fgUsePqSrgbFastPath{ false };
 
 	ffxReturnCode_t FrameGenerationCallback(ffxDispatchDescFrameGeneration* a_params, void* a_userCtx)
 	{
-		if (a_params) {
-			const uint32_t incomingTransfer = a_params->backbufferTransferFunction;
-			const bool overridePq = fgUsePqSrgbFastPath.load(std::memory_order_relaxed) &&
-			                        incomingTransfer == FFX_API_BACKBUFFER_TRANSFER_FUNCTION_PQ;
-			if (overridePq)
-				a_params->backbufferTransferFunction = FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB;
-
-			static std::atomic<bool> loggedTransfer{ false };
-			if (!loggedTransfer.exchange(true, std::memory_order_relaxed)) {
-				REX::INFO("[FSR] frame generation first dispatch: transferFunction={} -> {} (0=sRGB, 1=PQ, 2=scRGB), luminance=[{:.1f}, {:.1f}]",
-					incomingTransfer, a_params->backbufferTransferFunction,
-					a_params->minMaxLuminance[0], a_params->minMaxLuminance[1]);
-			}
+		static std::atomic<bool> loggedTransfer{ false };
+		if (a_params && !loggedTransfer.exchange(true, std::memory_order_relaxed)) {
+			REX::INFO("[FSR] frame generation first dispatch: transferFunction={} (0=sRGB, 1=PQ, 2=scRGB), luminance=[{:.1f}, {:.1f}]",
+				a_params->backbufferTransferFunction, a_params->minMaxLuminance[0], a_params->minMaxLuminance[1]);
 		}
 		const ffxReturnCode_t rc = ffxModule.Dispatch(reinterpret_cast<ffxContext*>(a_userCtx), &a_params->header);
 		if (rc == FFX_API_RETURN_OK) {
@@ -403,19 +390,16 @@ bool FidelityFX::CreateContexts(IDXGIFactory5* a_dxgiFactory, DXGI_SWAP_CHAIN_DE
 				RuntimeName(), static_cast<int>(sourceFormat), static_cast<int>(displayFormat));
 	}
 
-	// Only enable FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE for linear floating-point scRGB
-	// back buffers. R10G10B10A2_UNORM PQ is already a [0, 1] perceptual UNORM curve; enabling HDR+PQ
-	// on FSR 4.0.2 ML FG caused ~3x GPU contention with FSR 4.1.2 on the RX 9060 XT (4.4 -> 13.6 ms),
-	// whereas treating PQ UNORM like sRGB matches the fast ReShade AutoHDR path.
-	const bool linearHdrBackBuffer = displayFormat == DXGI_FORMAT_R16G16B16A16_FLOAT;
-	fgUsePqSrgbFastPath.store(displayFormat == DXGI_FORMAT_R10G10B10A2_UNORM, std::memory_order_relaxed);
+	// With ReShade AutoHDR the game renders SDR (sourceFormat == RGBA8) and HDR is applied after FG;
+	// with native HDR mods (e.g. FO4Isotope), sourceFormat is already HDR10/scRGB before FG runs.
+	const bool nativeHdr = sourceFormat == DXGI_FORMAT_R10G10B10A2_UNORM || sourceFormat == DXGI_FORMAT_R16G16B16A16_FLOAT;
 
 	// ---- frame generation
 	ffx::CreateContextDescFrameGeneration createFg{};
 	createFg.displaySize = { a_desc->Width, a_desc->Height };
 	createFg.maxRenderSize = createFg.displaySize;
 	createFg.flags = FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT;
-	if (linearHdrBackBuffer)
+	if (nativeHdr)
 		createFg.flags |= FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE;
 	createFg.backBufferFormat = ffxApiGetSurfaceFormatDX12(displayFormat);
 

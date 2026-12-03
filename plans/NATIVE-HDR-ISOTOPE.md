@@ -125,7 +125,7 @@ Phase 2 produced full-screen 4K HDR10 output with FSR 4.1.2 active, but the 18:3
   - **`game thread waited for this thread`:** `0.00 ms` on `0 / 2831` frames; `D3D11 gate pending`: `0 / 710`.
   - **Timeline ms after Present:** `3090 copy -3.3..+5.9` | `9060 unpack -1.7..+6.5` | `9060 list 8.1..9.4`.
   - **RX 9060 XT VRAM:** `1.6 GB` (down from `1.9 GB` with AFMF).
-- **Note on `FidelityFX.cpp` FG PQ override:** Now that AFMF is proven to be what caused the slowdown, keeping `FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE` off + `PQ -> sRGB` matches the previous ReShade AutoHDR behavior; we can optionally re-test enabling true HDR/PQ on FFX FG if any highlight artifacts are ever noticed on generated frames.
+- **Note on `FidelityFX.cpp` FG PQ override (verified 19:50 run):** Re-enabling `FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE` and native `transferFunction = 1 (PQ)` with AFMF off had **zero** performance cost: locked `71.0 / 142.0 fps`, `FSR 4.1.2 = 4.67–4.79 ms`, `FFX Present = 0.87–1.94 ms` (`11.4–12.8 ms` display-thread idle), `CompositeMapped` (±2 px tightened) `= 1.11–1.14 ms`, `game thread waited = 0.00 ms`, `D3D11 gate pending = 0/710`, and Pip-Boy with `bNativeInMenus=0` jumped from `32.9` -> `65.8–68.7 fps`. Kept true native HDR+PQ enabled.
 
 ## 8. Phase 4: Fixing UI Object-Outline Bleed-Through (`SecondaryUpscaleCS.hlsl`)
 
