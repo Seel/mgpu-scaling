@@ -22,7 +22,7 @@
 			"type": "text"
 		},
 		{
-			"text": "Frame Generation: on/off, FSR runtime and providers. Second GPU: the two-GPU transport. Upscaling: the method and the render resolution.",
+			"text": "Frame Generation: on/off, FSR runtime and providers. Second GPU: the two-GPU transport. Upscaling: the method and the render resolution. Post-Processing: sharpening and color grading on the second GPU.",
 			"type": "text"
 		},
 		{
@@ -432,6 +432,181 @@
 					"help": "Verbose diagnostic logging for troubleshooting. Logs go to F4SE/MGPUScaling.log. Requires a game restart. (Default: Off)",
 					"valueOptions": {
 						"sourceType": "ModSettingBool"
+					}
+				}
+			]
+		},
+		{
+			"pageDisplayName": "Post-Processing",
+			"content": [
+				{
+					"text": "ABOUT",
+					"type": "section"
+				},
+				{
+					"text": "Runs on the second GPU when FSR 4.1 (second GPU) upscaling is active. All settings apply live without restarting.",
+					"type": "text"
+				},
+				{
+					"text": "",
+					"type": "text"
+				},
+				{
+					"text": "Wide Sharpen (SlowSharp) and Fine Sharpen (depth-aware) run in that order after FSR 4.1 on the UI-free scene, so HUD and text stay sharp without artifacts. Vibrance and Saturation run last over both the scene and UI (including menus and Pip-Boy).",
+					"type": "text"
+				},
+				{
+					"text": "",
+					"type": "text"
+				},
+				{
+					"id": "bEnablePostProcess:PostProcess",
+					"text": "Enable Post-Processing",
+					"type": "switcher",
+					"help": "Master toggle for all post-processing effects (useful for quick A/B comparisons). When off or when all individual effects are disabled/zero, no extra GPU passes run. (Default: On)",
+					"valueOptions": {
+						"sourceType": "ModSettingBool"
+					}
+				},
+				{
+					"text": "",
+					"type": "text"
+				},
+				{
+					"text": "WIDE SHARPEN (SLOWSHARP)",
+					"type": "section"
+				},
+				{
+					"id": "bSlowSharpEnable:PostProcess",
+					"text": "Enable Wide Sharpen (SlowSharp)",
+					"type": "switcher",
+					"help": "Separable edge-avoiding wide unsharp mask (CC0) that emphasizes larger texture details and local contrast without ringing around strong edges. Runs before Fine Sharpen. (Default: Off)",
+					"valueOptions": {
+						"sourceType": "ModSettingBool"
+					}
+				},
+				{
+					"id": "fSlowSharpIntensity:PostProcess",
+					"text": "Wide Sharpen Intensity",
+					"type": "slider",
+					"help": "Strength of the wide-detail sharpening pass. (Default: 0.50)",
+					"valueOptions": {
+						"sourceType": "ModSettingFloat",
+						"min": 0.0,
+						"max": 2.0,
+						"step": 0.05
+					}
+				},
+				{
+					"id": "fSlowSharpThreshold:PostProcess",
+					"text": "Edge Avoidance Threshold",
+					"type": "slider",
+					"help": "Color-difference limit for excluding neighboring pixels across strong edges from the blur. Lower values avoid halos more strictly; higher values sharpen across stronger contrast edges. (Default: 0.10)",
+					"valueOptions": {
+						"sourceType": "ModSettingFloat",
+						"min": 0.01,
+						"max": 0.5,
+						"step": 0.01
+					}
+				},
+				{
+					"id": "iSlowSharpRadius:PostProcess",
+					"text": "Filter Radius",
+					"type": "slider",
+					"help": "Half-width of the separable filter in pixels. Larger values emphasize broader macro texture detail. (Default: 8)",
+					"valueOptions": {
+						"sourceType": "ModSettingInt",
+						"min": 1,
+						"max": 16,
+						"step": 1
+					}
+				},
+				{
+					"text": "",
+					"type": "text"
+				},
+				{
+					"text": "FINE SHARPEN (DEPTH-AWARE)",
+					"type": "section"
+				},
+				{
+					"id": "bFineSharpEnable:PostProcess",
+					"text": "Enable Fine Sharpen",
+					"type": "switcher",
+					"help": "Depth-aware local-contrast fine sharpener that brings out micro texture detail while suppressing halos on object silhouettes. Runs after Wide Sharpen. (Default: Off)",
+					"valueOptions": {
+						"sourceType": "ModSettingBool"
+					}
+				},
+				{
+					"id": "fFineSharpStrength:PostProcess",
+					"text": "Fine Sharpen Strength",
+					"type": "slider",
+					"help": "Strength of the fine texture detail sharpening pass. (Default: 0.70)",
+					"valueOptions": {
+						"sourceType": "ModSettingFloat",
+						"min": 0.0,
+						"max": 1.5,
+						"step": 0.05
+					}
+				},
+				{
+					"id": "bFineSharpDepthMask:PostProcess",
+					"text": "Use Depth Edge Mask",
+					"type": "switcher",
+					"help": "Suppresses sharpening across depth silhouettes (object outlines) to prevent halos while keeping sloped ground and wall textures sharp. (Default: On)",
+					"valueOptions": {
+						"sourceType": "ModSettingBool"
+					}
+				},
+				{
+					"id": "bFineSharpLocalContrast:PostProcess",
+					"text": "Use Local Contrast Weighting",
+					"type": "switcher",
+					"help": "Boosts low-contrast surface textures while dampening sharpening on already high-contrast edges. (Default: On)",
+					"valueOptions": {
+						"sourceType": "ModSettingBool"
+					}
+				},
+				{
+					"id": "bFineSharpLumaOnly:PostProcess",
+					"text": "Luma-Only Sharpening",
+					"type": "switcher",
+					"help": "On: sharpens brightness only to prevent color fringing. Off: sharpens RGB channels independently. (Default: On)",
+					"valueOptions": {
+						"sourceType": "ModSettingBool"
+					}
+				},
+				{
+					"text": "",
+					"type": "text"
+				},
+				{
+					"text": "COLOR (SCENE + UI)",
+					"type": "section"
+				},
+				{
+					"id": "fVibrance:PostProcess",
+					"text": "Vibrance",
+					"type": "slider",
+					"help": "Adaptive color boost: lifts muted colors more than already-vivid ones, protecting highlights and skin tones from clipping. Applies to both the scene and UI. (Default: 0.00)",
+					"valueOptions": {
+						"sourceType": "ModSettingFloat",
+						"min": -1.0,
+						"max": 1.0,
+						"step": 0.05
+					}
+				},
+				{
+					"id": "fSaturation:PostProcess",
+					"text": "Saturation",
+					"type": "slider",
+					"help": "Uniform color boost: scales all colors equally (-1.0 = grayscale, 0.0 = unchanged, +1.0 = 2x chroma). Applies to both the scene and UI. (Default: 0.00)",
+					"valueOptions": {
+						"sourceType": "ModSettingFloat",
+						"min": -1.0,
+						"max": 1.0,
+						"step": 0.05
 					}
 				}
 			]

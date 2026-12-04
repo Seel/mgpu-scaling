@@ -2,6 +2,7 @@
 
 #include "Buffer.h"
 #include "FrameSlots.h"
+#include "PostProcessSettings.h"
 
 #include "SimpleIni.h"
 
@@ -47,6 +48,7 @@ public:
 		int directGpuCopyRoute = 0;      ///< bDirectGPUCopy's display-GPU side: 0 = D3D12 GPU upload heaps when offered (Win11 24H2+), else Vulkan; 1 = Vulkan; restart
 		bool displayThread = true;       ///< Hidden test switch (ini only, not in MCM): 0 = FFX's Present on the game thread, for A/B runs; restart
 		bool measureUITiles = false;     ///< Hidden measurement switch (ini only): 1 = run the D3D11 UI-tiles measurement pass every frame
+		PostProcessSettings postProcess; ///< [PostProcess]: secondary-GPU sharpening and final color grading (live)
 	};
 
 	Settings settings;

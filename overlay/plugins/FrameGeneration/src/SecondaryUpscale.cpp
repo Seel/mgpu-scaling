@@ -18,6 +18,7 @@
 namespace
 {
 	constexpr const wchar_t* kShaderPath = MGPU_SHADER(L"SecondaryUpscaleCS.hlsl");
+	constexpr const wchar_t* kPostProcessShaderPath = MGPU_SHADER(L"PostProcessCS.hlsl");
 
 	D3D12_RESOURCE_BARRIER Transition(ID3D12Resource* a_resource, D3D12_RESOURCE_STATES a_before,
 		D3D12_RESOURCE_STATES a_after)
@@ -203,7 +204,7 @@ void SecondaryUpscale::RecordLocalConversion(ID3D12GraphicsCommandList* a_list, 
 {
 	if (!ConvertsLocally() || !a_list || !a_backBuffer || a_slot >= localSlots)
 		return;
-	RecordCopyThroughComposite(a_list, a_slot, localFrames[a_slot], a_backBuffer);
+	RecordCopyThroughComposite(a_list, a_slot, localFrames[a_slot], a_backBuffer, ColorGradeConstants{});
 	if (!loggedLocalFrame) {
 		REX::INFO("[FG] first frame converted into the {} back buffer on the game's GPU (frame slot {})",
 			FormatName(displayFormat), a_slot);
@@ -307,6 +308,15 @@ bool SecondaryUpscale::CreatePipeline(bool a_upscale)
 		output = nullptr;
 	for (auto& hudlessOut : hudlessOutputs)
 		hudlessOut = nullptr;
+	useHudlessOutput = {};
+	ppReady = false;
+	ppRootSignature = nullptr;
+	ppSlowSharpH = nullptr;
+	ppSlowSharpV = nullptr;
+	ppFineSharp = nullptr;
+	ppDescriptors = nullptr;
+	ppScratchA = nullptr;
+	ppScratchB = nullptr;
 
 	// One table per slot: t0-t2, u0-u1.
 	D3D12_DESCRIPTOR_RANGE ranges[2]{};
@@ -317,7 +327,7 @@ bool SecondaryUpscale::CreatePipeline(bool a_upscale)
 	ranges[1].NumDescriptors = 2;
 	ranges[1].OffsetInDescriptorsFromTableStart = 3;
 
-	D3D12_ROOT_PARAMETER parameters[3]{};
+	D3D12_ROOT_PARAMETER parameters[4]{};
 	parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
 	parameters[0].DescriptorTable.NumDescriptorRanges = 2;
 	parameters[0].DescriptorTable.pDescriptorRanges = ranges;
@@ -332,9 +342,14 @@ bool SecondaryUpscale::CreatePipeline(bool a_upscale)
 	parameters[2].Constants.ShaderRegister = 1;
 	parameters[2].Constants.Num32BitValues = sizeof(IsotopePresentationMapping) / sizeof(UINT);
 	parameters[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+	// b2: final color grading (vibrance / saturation); Composite / CompositeMapped / Copy.
+	parameters[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+	parameters[3].Constants.ShaderRegister = 2;
+	parameters[3].Constants.Num32BitValues = sizeof(ColorGradeConstants) / sizeof(UINT);
+	parameters[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
 	D3D12_ROOT_SIGNATURE_DESC rootDesc{};
-	rootDesc.NumParameters = 3;
+	rootDesc.NumParameters = 4;
 	rootDesc.pParameters = parameters;
 
 	winrt::com_ptr<ID3DBlob> serialized;
@@ -349,9 +364,8 @@ bool SecondaryUpscale::CreatePipeline(bool a_upscale)
 
 	if (a_upscale && !CreateComputePipeline("Composite", pipeline))
 		return false;
-	// Native frames into a back buffer the copy engine cannot convert to. (sourceFormat is the game's
-	// RGBA8 except in single-GPU mode, which comes here only when the two formats differ.)
-	if (displayFormat != sourceFormat && !CreateComputePipeline("Copy", copyPipeline))
+	// Native frames into a non-matching back buffer (HDR add-on) or with final color grading active.
+	if ((a_upscale || displayFormat != sourceFormat) && !CreateComputePipeline("Copy", copyPipeline))
 		return false;
 
 	D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
@@ -387,6 +401,13 @@ bool SecondaryUpscale::CreatePipeline(bool a_upscale)
 			if (FAILED(hr))
 				return fail("CreateCommittedResource(FSR 4.1 output)", hr);
 			output->SetName(L"FG-GPU1 FSR 4.1 output");
+
+			auto& hudlessOut = hudlessOutputs[slot];
+			hr = device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+				IID_PPV_ARGS(hudlessOut.put()));
+			if (FAILED(hr))
+				return fail("CreateCommittedResource(FSR 4.1 HUD-less output)", hr);
+			hudlessOut->SetName(L"FG-GPU1 FSR 4.1 HUD-less output");
 		}
 	}
 	desc.Format = displayFormat;
@@ -400,6 +421,9 @@ bool SecondaryUpscale::CreatePipeline(bool a_upscale)
 	// frame's own list.
 	if (!a_upscale)
 		return true;
+
+	// Post-process sharpening pipelines (non-fatal if missing/failed: FSR 4.1 keeps running).
+	ppReady = CreatePostProcessPipeline();
 
 	for (auto& allocator : allocators) {
 		hr = device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(allocator.put()));
@@ -487,12 +511,15 @@ void SecondaryUpscale::SetFinalLane(int a_lane)
 	hasFinalMirror = OwnsPresent() && finalLane >= 0;
 	for (UINT slot = 0; hasFinalMirror && slot < Slots(); ++slot)
 		hasFinalMirror = bridge->Mirror(finalLane, slot) != nullptr;
-	// Conversion only: no other lane is bound, so the finished frame's descriptors are written now.
-	if (converting && !planned && !WriteFinishedDescriptors()) {
-		converting = false;
-		hasFinalMirror = false;
-		REX::CRITICAL("[FG-GPU1] the finished frame has no mirror on the display GPU; the {} swap chain gets no frames",
-			FormatName(displayFormat));
+	// Initialize the finished-frame copy descriptors immediately so Copy works on the main menu
+	// and loading screens before BindLanes runs (format conversion and final color grading).
+	if (hasFinalMirror && !WriteFinishedDescriptors()) {
+		if (converting && !planned) {
+			converting = false;
+			hasFinalMirror = false;
+			REX::CRITICAL("[FG-GPU1] the finished frame has no mirror on the display GPU; the {} swap chain gets no frames",
+				FormatName(displayFormat));
+		}
 	}
 }
 
@@ -607,6 +634,12 @@ bool SecondaryUpscale::BindLanes(int a_sceneLane, int a_depthLane, int a_motionL
 			}
 		}
 
+		if (ppReady && !CreatePostProcessScratch()) {
+			ppReady = false;
+			REX::ERROR("[PostProcess] recreating scratch textures for {} failed; sharpening is off for this session",
+				FormatName(sceneFormat));
+		}
+
 		// Recreate the FSR 4.1 upscaler context for the scene lane's true color space (e.g. FP16 linear HDR).
 		auto ffx = FidelityFX::GetSingleton();
 		ffx->DestroyUpscaler();
@@ -651,7 +684,14 @@ bool SecondaryUpscale::BindLanes(int a_sceneLane, int a_depthLane, int a_motionL
 		uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
 		device->CreateUnorderedAccessView(composite.get(), nullptr, &uav, handle);
 		handle.ptr += descriptorSize;
-		device->CreateUnorderedAccessView(isotopeMapped ? hudlessOutputs[slot].get() : nullptr, nullptr, &uav, handle);
+		D3D12_UNORDERED_ACCESS_VIEW_DESC hudlessUav{};
+		hudlessUav.Format = hudlessOutputs[slot] ? hudlessOutputs[slot]->GetDesc().Format : sourceFormat;
+		hudlessUav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+		device->CreateUnorderedAccessView(hudlessOutputs[slot].get(), nullptr, &hudlessUav, handle);
+	}
+	if (ppReady && !WritePostProcessDescriptors()) {
+		ppReady = false;
+		REX::ERROR("[PostProcess] writing descriptors failed; sharpening is off for this session");
 	}
 	bound = true;
 	REX::INFO("[FSR4] lanes bound: scene, depth and motion vectors {}x{} -> FSR 4.1 {}x{}; the UI is composited over it",
@@ -686,6 +726,7 @@ void SecondaryUpscale::BeginFrame(UINT a_slot, UINT a_renderWidth, UINT a_render
 	p.cameraNear = *cameraNear;
 	p.cameraFar = *cameraFar;
 	p.fovY = FidelityFX::VerticalFov();  // latched in the world pass
+	p.postProcess = Upscaling::GetSingleton()->settings.postProcess;
 	QueryPerformanceCounter(&p.qpc);
 
 	pending[a_slot] = true;
@@ -810,17 +851,38 @@ bool SecondaryUpscale::TrySubmit(UINT a_slot)
 
 	const auto rc = FidelityFX::GetSingleton()->DispatchUpscale(dispatch);
 
-	const D3D12_RESOURCE_BARRIER after[4] = {
-		Transition(scene, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
-		Transition(depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
-		Transition(motion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
-		Transition(output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)
-	};
-	list->ResourceBarrier(4, after);
-
 	if (queryHeap) {
 		list->EndQuery(queryHeap.get(), D3D12_QUERY_TYPE_TIMESTAMP, a_slot * kMarks + kMarkUpscaleEnd);
 		written[a_slot] |= (1u << kMarkUpscaleBegin) | (1u << kMarkUpscaleEnd);
+	}
+
+	const bool runSlow = ppReady && p.postProcess.SlowSharpActive();
+	const bool runFine = ppReady && p.postProcess.FineSharpActive();
+	if (rc == ffx::ReturnCode::Ok && (runSlow || runFine)) {
+		if (queryHeap)
+			list->EndQuery(queryHeap.get(), D3D12_QUERY_TYPE_TIMESTAMP, a_slot * kMarks + kMarkPostProcessBegin);
+
+		RecordPostProcess(a_slot, depth, output, runSlow, runFine);
+
+		const D3D12_RESOURCE_BARRIER finishInputs[3] = {
+			Transition(scene, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
+			Transition(depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
+			Transition(motion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON)
+		};
+		list->ResourceBarrier(3, finishInputs);
+
+		if (queryHeap) {
+			list->EndQuery(queryHeap.get(), D3D12_QUERY_TYPE_TIMESTAMP, a_slot * kMarks + kMarkPostProcessEnd);
+			written[a_slot] |= (1u << kMarkPostProcessBegin) | (1u << kMarkPostProcessEnd);
+		}
+	} else {
+		const D3D12_RESOURCE_BARRIER after[4] = {
+			Transition(scene, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
+			Transition(depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
+			Transition(motion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
+			Transition(output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)
+		};
+		list->ResourceBarrier(4, after);
 	}
 
 	hr = list->Close();
@@ -851,13 +913,17 @@ bool SecondaryUpscale::TrySubmit(UINT a_slot)
 }
 
 void SecondaryUpscale::RecordPresent(ID3D12GraphicsCommandList* a_list, UINT a_slot, bool a_upscaled,
-	ID3D12Resource* a_backBuffer, const IsotopePresentationMapping* a_isotopeMapping)
+	ID3D12Resource* a_backBuffer, const IsotopePresentationMapping* a_isotopeMapping,
+	const PostProcessSettings* a_postProcess)
 {
 	if (!HasFinalMirror() || !a_list || !a_backBuffer || a_slot >= kSlots)
 		return;
 	auto bridge = CrossAdapterBridge::GetSingleton();
 	ID3D12Resource* finished = bridge->Mirror(finalLane, a_slot);
 	const bool compositeUi = a_upscaled && Ready();
+	const bool colorActive = a_postProcess && a_postProcess->AnyColorActive();
+	const bool displayIsPq = displayFormat == DXGI_FORMAT_R10G10B10A2_UNORM;
+	const bool displayIsLinear = displayFormat == DXGI_FORMAT_R16G16B16A16_FLOAT;
 
 	// A native frame does not pass TrySubmit, which collects the slot's previous timestamps; do it
 	// here, and drop them if that frame is somehow still running, so two frames never mix.
@@ -870,6 +936,7 @@ void SecondaryUpscale::RecordPresent(ID3D12GraphicsCommandList* a_list, UINT a_s
 		a_list->EndQuery(queryHeap.get(), D3D12_QUERY_TYPE_TIMESTAMP, a_slot * kMarks + kMarkPresentBegin);
 
 	if (compositeUi && isotopeMapped && mappedPipeline) {
+		useHudlessOutput[a_slot] = true;
 		ID3D12Resource* scene = bridge->Mirror(sceneLane, a_slot);
 		ID3D12Resource* output = outputs[a_slot].get();
 		ID3D12Resource* hudlessOut = hudlessOutputs[a_slot].get();
@@ -907,6 +974,9 @@ void SecondaryUpscale::RecordPresent(ID3D12GraphicsCommandList* a_list, UINT a_s
 			mapping.armorPeakUiRelative = 0.0f;
 		}
 		a_list->SetComputeRoot32BitConstants(2, sizeof(IsotopePresentationMapping) / sizeof(UINT), &mapping, 0);
+		const bool bt2020 = displayIsPq && mapping.mode != 0 && mapping.mode != 4 && mapping.mode != 5;
+		const ColorGradeConstants grade = MakeColorGradeConstants(a_postProcess, true, bt2020, false);
+		a_list->SetComputeRoot32BitConstants(3, sizeof(ColorGradeConstants) / sizeof(UINT), &grade, 0);
 		a_list->Dispatch((displayWidth + 7) / 8, (displayHeight + 7) / 8, 1);
 
 		const D3D12_RESOURCE_BARRIER after[6] = {
@@ -927,13 +997,22 @@ void SecondaryUpscale::RecordPresent(ID3D12GraphicsCommandList* a_list, UINT a_s
 	} else if (compositeUi) {
 		ID3D12Resource* scene = bridge->Mirror(sceneLane, a_slot);
 		ID3D12Resource* output = outputs[a_slot].get();
-		const D3D12_RESOURCE_BARRIER before[4] = {
+		ID3D12Resource* hudlessOut = hudlessOutputs[a_slot].get();
+		const bool writeHudless = colorActive && hudlessOut != nullptr;
+		useHudlessOutput[a_slot] = writeHudless;
+
+		D3D12_RESOURCE_BARRIER before[5] = {
 			Transition(scene, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
 			Transition(finished, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
 			Transition(output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-			Transition(composite.get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+			Transition(composite.get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+			{}
 		};
-		a_list->ResourceBarrier(4, before);
+		UINT beforeCount = 4;
+		if (writeHudless) {
+			before[beforeCount++] = Transition(hudlessOut, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+		}
+		a_list->ResourceBarrier(beforeCount, before);
 
 		ID3D12DescriptorHeap* heaps[] = { descriptors.get() };
 		a_list->SetDescriptorHeaps(1, heaps);
@@ -947,28 +1026,38 @@ void SecondaryUpscale::RecordPresent(ID3D12GraphicsCommandList* a_list, UINT a_s
 		const BlitConstants constants = MakeBlitConstants(params[a_slot].renderWidth, params[a_slot].renderHeight,
 			displayWidth, displayHeight);
 		a_list->SetComputeRoot32BitConstants(1, 4, &constants, 0);
+		const ColorGradeConstants grade = MakeColorGradeConstants(a_postProcess, writeHudless, displayIsPq, displayIsLinear);
+		a_list->SetComputeRoot32BitConstants(3, sizeof(ColorGradeConstants) / sizeof(UINT), &grade, 0);
 		a_list->Dispatch((displayWidth + 7) / 8, (displayHeight + 7) / 8, 1);
 
-		const D3D12_RESOURCE_BARRIER after[5] = {
+		D3D12_RESOURCE_BARRIER after[6] = {
 			Transition(scene, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
 			Transition(finished, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
 			Transition(output, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
 			Transition(composite.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-			Transition(a_backBuffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST)
+			Transition(a_backBuffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST),
+			{}
 		};
-		a_list->ResourceBarrier(5, after);
+		UINT afterCount = 5;
+		if (writeHudless) {
+			after[afterCount++] = Transition(hudlessOut, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+		}
+		a_list->ResourceBarrier(afterCount, after);
 		a_list->CopyResource(a_backBuffer, composite.get());
 		const D3D12_RESOURCE_BARRIER done[2] = {
 			Transition(composite.get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
 			Transition(a_backBuffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)
 		};
 		a_list->ResourceBarrier(2, done);
-	} else if (copyPipeline) {
-		// Rendered natively (menus, loading), not upscalable, or not upscaling at all, into a back
-		// buffer of another format (HDR add-on): converted on the way.
-		RecordCopyThroughComposite(a_list, a_slot, finished, a_backBuffer);
+	} else if (copyPipeline && (displayFormat != sourceFormat || colorActive)) {
+		// Rendered natively (menus, loading), not upscalable, or not upscaling at all: convert
+		// format and/or apply final color grading so menus/Pip-Boy match gameplay colors.
+		useHudlessOutput[a_slot] = false;
+		const ColorGradeConstants grade = MakeColorGradeConstants(a_postProcess, false, displayIsPq, displayIsLinear);
+		RecordCopyThroughComposite(a_list, a_slot, finished, a_backBuffer, grade);
 	} else {
 		// Rendered natively (menus, loading) or not upscalable: shown as the render GPU finished it.
+		useHudlessOutput[a_slot] = false;
 		const D3D12_RESOURCE_BARRIER before[2] = {
 			Transition(finished, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
 			Transition(a_backBuffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST)
@@ -993,7 +1082,7 @@ void SecondaryUpscale::RecordPresent(ID3D12GraphicsCommandList* a_list, UINT a_s
 }
 
 void SecondaryUpscale::RecordCopyThroughComposite(ID3D12GraphicsCommandList* a_list, UINT a_slot,
-	ID3D12Resource* a_finished, ID3D12Resource* a_backBuffer)
+	ID3D12Resource* a_finished, ID3D12Resource* a_backBuffer, const ColorGradeConstants& a_grade)
 {
 	// A swap-chain buffer is a render target, not a UAV, so the shader writes the composite and the
 	// copy engine moves it (same format) into the back buffer.
@@ -1010,6 +1099,7 @@ void SecondaryUpscale::RecordCopyThroughComposite(ID3D12GraphicsCommandList* a_l
 	D3D12_GPU_DESCRIPTOR_HANDLE table = descriptors->GetGPUDescriptorHandleForHeapStart();
 	table.ptr += static_cast<UINT64>(a_slot * kDescriptorsPerSlot) * descriptorSize;
 	a_list->SetComputeRootDescriptorTable(0, table);
+	a_list->SetComputeRoot32BitConstants(3, sizeof(ColorGradeConstants) / sizeof(UINT), &a_grade, 0);
 	a_list->Dispatch((displayWidth + 7) / 8, (displayHeight + 7) / 8, 1);
 
 	const D3D12_RESOURCE_BARRIER after[3] = {
@@ -1030,7 +1120,7 @@ ID3D12Resource* SecondaryUpscale::Output(UINT a_slot) const noexcept
 {
 	if (a_slot >= kSlots)
 		return nullptr;
-	return isotopeMapped ? hudlessOutputs[a_slot].get() : outputs[a_slot].get();
+	return (useHudlessOutput[a_slot] && hudlessOutputs[a_slot]) ? hudlessOutputs[a_slot].get() : outputs[a_slot].get();
 }
 
 void SecondaryUpscale::EndFrame(UINT a_slot, bool a_upscaled)
@@ -1064,6 +1154,7 @@ void SecondaryUpscale::CollectTimings(UINT a_slot)
 			a_stat.Add(static_cast<double>(ticks[a_end] - ticks[a_begin]) * timestampToMs);
 	};
 	span(kMarkUpscaleBegin, kMarkUpscaleEnd, statUpscale);
+	span(kMarkPostProcessBegin, kMarkPostProcessEnd, statPostProcess);
 	if (marks & (1u << 31))
 		span(kMarkPresentBegin, kMarkPresentEnd, statComposite);
 }
@@ -1083,17 +1174,342 @@ void SecondaryUpscale::LogStats()
 		return;
 	statLastLog = now;
 
+	const std::string ppNote = statPostProcess.count ?
+	                               std::format(" | post-process avg {:.2f} ms max {:.2f} ms", statPostProcess.Mean(),
+									   statPostProcess.max) :
+	                               std::string{};
 	REX::INFO("[FSR4] {}x{} -> {}x{}: {} frames upscaled, {} at full resolution, {} history resets | FSR {} on the display GPU "
-			  "avg {:.2f} ms max {:.2f} ms | UI composite + copy avg {:.2f} ms max {:.2f} ms{}",
+			  "avg {:.2f} ms max {:.2f} ms{} | UI composite + copy avg {:.2f} ms max {:.2f} ms{}",
 		lastRenderWidth ? lastRenderWidth : renderWidth, lastRenderWidth ? lastRenderHeight : renderHeight, displayWidth,
 		displayHeight, statUpscaled, statNative, statResets,
-		FidelityFX::GetSingleton()->upscalerProvider, statUpscale.Mean(), statUpscale.max, statComposite.Mean(),
+		FidelityFX::GetSingleton()->upscalerProvider, statUpscale.Mean(), statUpscale.max, ppNote, statComposite.Mean(),
 		statComposite.max, failed ? " | OFF (see the CRITICAL line above)" : "");
 	statUpscale = {};
+	statPostProcess = {};
 	statComposite = {};
 	statUpscaled = 0;
 	statNative = 0;
 	statResets = 0;
+}
+
+bool SecondaryUpscale::CreatePostProcessComputePipeline(const char* a_entry, winrt::com_ptr<ID3D12PipelineState>& a_pipeline)
+{
+	const std::string displayW = std::to_string(displayWidth);
+	const std::string displayH = std::to_string(displayHeight);
+	const D3D_SHADER_MACRO defines[] = { { "DISPLAY_WIDTH", displayW.c_str() }, { "DISPLAY_HEIGHT", displayH.c_str() },
+		{ nullptr, nullptr } };
+
+	winrt::com_ptr<ID3DBlob> shader;
+	winrt::com_ptr<ID3DBlob> errors;
+	HRESULT hr = D3DCompileFromFile(kPostProcessShaderPath, defines, D3D_COMPILE_STANDARD_FILE_INCLUDE, a_entry, "cs_5_0",
+		D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, shader.put(), errors.put());
+	if (FAILED(hr)) {
+		if (errors)
+			REX::ERROR("[PostProcess] {}", static_cast<const char*>(errors->GetBufferPointer()));
+		REX::ERROR("[PostProcess] compiling PostProcessCS.hlsl ({}) failed (hr={:#010x})", a_entry, static_cast<std::uint32_t>(hr));
+		return false;
+	}
+
+	D3D12_COMPUTE_PIPELINE_STATE_DESC pipelineDesc{};
+	pipelineDesc.pRootSignature = ppRootSignature.get();
+	pipelineDesc.CS = { shader->GetBufferPointer(), shader->GetBufferSize() };
+	hr = device->CreateComputePipelineState(&pipelineDesc, IID_PPV_ARGS(a_pipeline.put()));
+	if (FAILED(hr)) {
+		REX::ERROR("[PostProcess] CreateComputePipelineState ({}) failed (hr={:#010x})", a_entry, static_cast<std::uint32_t>(hr));
+		return false;
+	}
+	return true;
+}
+
+bool SecondaryUpscale::CreatePostProcessScratch()
+{
+	ppScratchA = nullptr;
+	ppScratchB = nullptr;
+
+	D3D12_RESOURCE_DESC desc{};
+	desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+	desc.Width = displayWidth;
+	desc.Height = displayHeight;
+	desc.DepthOrArraySize = 1;
+	desc.MipLevels = 1;
+	desc.Format = sceneFormat;
+	desc.SampleDesc.Count = 1;
+	desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+	desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+	D3D12_HEAP_PROPERTIES defaultHeap{};
+	defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+
+	HRESULT hr = device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
+		nullptr, IID_PPV_ARGS(ppScratchA.put()));
+	if (FAILED(hr)) {
+		REX::ERROR("[PostProcess] CreateCommittedResource(scratch A) failed (hr={:#010x})", static_cast<std::uint32_t>(hr));
+		return false;
+	}
+	ppScratchA->SetName(L"FG-GPU1 PostProcess scratch A");
+
+	hr = device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
+		nullptr, IID_PPV_ARGS(ppScratchB.put()));
+	if (FAILED(hr)) {
+		ppScratchA = nullptr;
+		REX::ERROR("[PostProcess] CreateCommittedResource(scratch B) failed (hr={:#010x})", static_cast<std::uint32_t>(hr));
+		return false;
+	}
+	ppScratchB->SetName(L"FG-GPU1 PostProcess scratch B");
+	return true;
+}
+
+bool SecondaryUpscale::CreatePostProcessPipeline()
+{
+	D3D12_DESCRIPTOR_RANGE ranges[2]{};
+	ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+	ranges[0].NumDescriptors = 2;  // t0, t1
+	ranges[0].OffsetInDescriptorsFromTableStart = 0;
+	ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+	ranges[1].NumDescriptors = 1;  // u0
+	ranges[1].OffsetInDescriptorsFromTableStart = 2;
+
+	D3D12_ROOT_PARAMETER paramsDesc[2]{};
+	paramsDesc[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	paramsDesc[0].DescriptorTable.NumDescriptorRanges = 2;
+	paramsDesc[0].DescriptorTable.pDescriptorRanges = ranges;
+	paramsDesc[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+	paramsDesc[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+	paramsDesc[1].Constants.ShaderRegister = 0;
+	paramsDesc[1].Constants.Num32BitValues = sizeof(PostProcessConstants) / sizeof(UINT);
+	paramsDesc[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+	D3D12_ROOT_SIGNATURE_DESC rootDesc{};
+	rootDesc.NumParameters = 2;
+	rootDesc.pParameters = paramsDesc;
+
+	winrt::com_ptr<ID3DBlob> serialized;
+	winrt::com_ptr<ID3DBlob> rootErrors;
+	HRESULT hr = D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, serialized.put(), rootErrors.put());
+	if (FAILED(hr)) {
+		REX::ERROR("[PostProcess] D3D12SerializeRootSignature failed (hr={:#010x})", static_cast<std::uint32_t>(hr));
+		return false;
+	}
+	hr = device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+		IID_PPV_ARGS(ppRootSignature.put()));
+	if (FAILED(hr)) {
+		REX::ERROR("[PostProcess] CreateRootSignature failed (hr={:#010x})", static_cast<std::uint32_t>(hr));
+		return false;
+	}
+
+	if (!CreatePostProcessComputePipeline("SlowSharpH", ppSlowSharpH) ||
+		!CreatePostProcessComputePipeline("SlowSharpV", ppSlowSharpV) ||
+		!CreatePostProcessComputePipeline("FineSharp", ppFineSharp)) {
+		return false;
+	}
+
+	D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
+	heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+	heapDesc.NumDescriptors = kSlots * kPpTablesPerSlot * kPpDescriptorsPerTable;
+	heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+	hr = device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(ppDescriptors.put()));
+	if (FAILED(hr)) {
+		REX::ERROR("[PostProcess] CreateDescriptorHeap failed (hr={:#010x})", static_cast<std::uint32_t>(hr));
+		return false;
+	}
+
+	if (!CreatePostProcessScratch())
+		return false;
+
+	REX::INFO("[PostProcess] secondary-GPU sharpening pipelines ready (SlowSharp + FineSharp, {}x{})", displayWidth, displayHeight);
+	return true;
+}
+
+bool SecondaryUpscale::WritePostProcessDescriptors()
+{
+	if (!ppDescriptors || !ppScratchA || !ppScratchB)
+		return false;
+	auto bridge = CrossAdapterBridge::GetSingleton();
+
+	const auto writeTable = [&](UINT a_slot, UINT a_table, ID3D12Resource* a_t0, ID3D12Resource* a_t1, ID3D12Resource* a_u0) {
+		D3D12_CPU_DESCRIPTOR_HANDLE handle = ppDescriptors->GetCPUDescriptorHandleForHeapStart();
+		handle.ptr += static_cast<SIZE_T>((a_slot * kPpTablesPerSlot + a_table) * kPpDescriptorsPerTable) * descriptorSize;
+
+		const auto writeSrv = [&](ID3D12Resource* a_res, DXGI_FORMAT a_fallbackFormat) {
+			D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+			srv.Format = a_res ? a_res->GetDesc().Format : a_fallbackFormat;
+			srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+			srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+			srv.Texture2D.MipLevels = 1;
+			device->CreateShaderResourceView(a_res, &srv, handle);
+			handle.ptr += descriptorSize;
+		};
+
+		writeSrv(a_t0, sceneFormat);
+		writeSrv(a_t1, sceneFormat);
+
+		D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+		uav.Format = a_u0->GetDesc().Format;
+		uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+		device->CreateUnorderedAccessView(a_u0, nullptr, &uav, handle);
+	};
+
+	for (UINT slot = 0; slot < Slots(); ++slot) {
+		ID3D12Resource* output = outputs[slot].get();
+		ID3D12Resource* depth = bridge->Mirror(depthLane, slot);
+		if (!output || !depth)
+			return false;
+		writeTable(slot, kPpTableSlowH, output, nullptr, ppScratchA.get());
+		writeTable(slot, kPpTableSlowV, ppScratchA.get(), output, ppScratchB.get());
+		writeTable(slot, kPpTableFineFromScratchB, ppScratchB.get(), depth, output);
+		writeTable(slot, kPpTableFineFromOutput, output, depth, ppScratchB.get());
+	}
+	return true;
+}
+
+SecondaryUpscale::ColorGradeConstants SecondaryUpscale::MakeColorGradeConstants(const PostProcessSettings* a_postProcess,
+	bool a_writeHudless, bool a_bt2020, bool a_linearHdr) const noexcept
+{
+	ColorGradeConstants grade{};
+	if (a_postProcess && a_postProcess->enabled) {
+		grade.vibrance = std::clamp(a_postProcess->vibrance, -1.0f, 1.0f);
+		grade.saturation = std::clamp(a_postProcess->saturation, -1.0f, 1.0f);
+	}
+	if (a_writeHudless)
+		grade.flags |= 1u;
+	if (a_bt2020)
+		grade.flags |= 2u;
+	if (a_linearHdr)
+		grade.flags |= 4u;
+	return grade;
+}
+
+void SecondaryUpscale::RecordPostProcess(UINT a_slot, ID3D12Resource* /*a_depth*/, ID3D12Resource* a_output,
+	bool a_runSlow, bool a_runFine)
+{
+	const auto& p = params[a_slot];
+	const auto& pp = p.postProcess;
+
+	PostProcessConstants constants{};
+	constants.renderWidth = p.renderWidth;
+	constants.renderHeight = p.renderHeight;
+	constants.depthScaleX = static_cast<float>(p.renderWidth) / static_cast<float>(displayWidth);
+	constants.depthScaleY = static_cast<float>(p.renderHeight) / static_cast<float>(displayHeight);
+	constants.cameraNear = p.cameraNear;
+	constants.cameraFar = p.cameraFar;
+	constants.slowSharpIntensity = std::clamp(pp.slowSharpIntensity, 0.0f, 2.0f);
+	constants.slowSharpThreshold = std::clamp(pp.slowSharpThreshold, 0.01f, 0.5f);
+	constants.slowSharpRadius = std::clamp(pp.slowSharpRadius, 1, 16);
+	constants.fineSharpStrength = std::clamp(pp.fineSharpStrength, 0.0f, 1.5f);
+	constants.flags = (pp.fineSharpDepthMask ? 1u : 0u) | (pp.fineSharpLocalContrast ? 2u : 0u) |
+	                  (pp.fineSharpLumaOnly ? 4u : 0u);
+	constants.colorSpace = sceneFormat == DXGI_FORMAT_R16G16B16A16_FLOAT ? 2u :
+	                       sceneFormat == DXGI_FORMAT_R10G10B10A2_UNORM  ? 1u :
+	                                                                       0u;
+
+	const auto tableHandle = [&](UINT a_table) {
+		D3D12_GPU_DESCRIPTOR_HANDLE h = ppDescriptors->GetGPUDescriptorHandleForHeapStart();
+		h.ptr += static_cast<UINT64>((a_slot * kPpTablesPerSlot + a_table) * kPpDescriptorsPerTable) * descriptorSize;
+		return h;
+	};
+
+	ID3D12DescriptorHeap* heaps[] = { ppDescriptors.get() };
+	list->SetDescriptorHeaps(1, heaps);
+	list->SetComputeRootSignature(ppRootSignature.get());
+	list->SetComputeRoot32BitConstants(1, sizeof(PostProcessConstants) / sizeof(UINT), &constants, 0);
+
+	if (a_runSlow && a_runFine) {
+		// SlowSharp (outputs -> ppScratchA -> ppScratchB) -> FineSharp (ppScratchB + depth -> outputs).
+		const D3D12_RESOURCE_BARRIER b1[2] = {
+			Transition(a_output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+			Transition(ppScratchA.get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+		};
+		list->ResourceBarrier(2, b1);
+
+		list->SetPipelineState(ppSlowSharpH.get());
+		list->SetComputeRootDescriptorTable(0, tableHandle(kPpTableSlowH));
+		list->Dispatch((displayWidth + 63) / 64, (displayHeight + 3) / 4, 1);
+
+		const D3D12_RESOURCE_BARRIER b2[2] = {
+			Transition(ppScratchA.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+			Transition(ppScratchB.get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+		};
+		list->ResourceBarrier(2, b2);
+
+		list->SetPipelineState(ppSlowSharpV.get());
+		list->SetComputeRootDescriptorTable(0, tableHandle(kPpTableSlowV));
+		list->Dispatch((displayWidth + 7) / 8, (displayHeight + 31) / 32, 1);
+
+		const D3D12_RESOURCE_BARRIER b3[3] = {
+			Transition(ppScratchA.get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
+			Transition(ppScratchB.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+			Transition(a_output, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+		};
+		list->ResourceBarrier(3, b3);
+
+		list->SetPipelineState(ppFineSharp.get());
+		list->SetComputeRootDescriptorTable(0, tableHandle(kPpTableFineFromScratchB));
+		list->Dispatch((displayWidth + 7) / 8, (displayHeight + 7) / 8, 1);
+
+		const D3D12_RESOURCE_BARRIER b4[2] = {
+			Transition(ppScratchB.get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
+			Transition(a_output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)
+		};
+		list->ResourceBarrier(2, b4);
+	} else if (a_runSlow) {
+		// SlowSharp only: outputs -> ppScratchA -> ppScratchB -> CopyResource -> outputs.
+		const D3D12_RESOURCE_BARRIER b1[2] = {
+			Transition(a_output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+			Transition(ppScratchA.get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+		};
+		list->ResourceBarrier(2, b1);
+
+		list->SetPipelineState(ppSlowSharpH.get());
+		list->SetComputeRootDescriptorTable(0, tableHandle(kPpTableSlowH));
+		list->Dispatch((displayWidth + 63) / 64, (displayHeight + 3) / 4, 1);
+
+		const D3D12_RESOURCE_BARRIER b2[2] = {
+			Transition(ppScratchA.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+			Transition(ppScratchB.get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+		};
+		list->ResourceBarrier(2, b2);
+
+		list->SetPipelineState(ppSlowSharpV.get());
+		list->SetComputeRootDescriptorTable(0, tableHandle(kPpTableSlowV));
+		list->Dispatch((displayWidth + 7) / 8, (displayHeight + 31) / 32, 1);
+
+		const D3D12_RESOURCE_BARRIER b3[3] = {
+			Transition(ppScratchA.get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
+			Transition(ppScratchB.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+			Transition(a_output, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)
+		};
+		list->ResourceBarrier(3, b3);
+		list->CopyResource(a_output, ppScratchB.get());
+
+		const D3D12_RESOURCE_BARRIER b4[2] = {
+			Transition(ppScratchB.get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
+			Transition(a_output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)
+		};
+		list->ResourceBarrier(2, b4);
+	} else if (a_runFine) {
+		// FineSharp only: outputs + depth -> ppScratchB -> CopyResource -> outputs.
+		const D3D12_RESOURCE_BARRIER b1[2] = {
+			Transition(a_output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+			Transition(ppScratchB.get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+		};
+		list->ResourceBarrier(2, b1);
+
+		list->SetPipelineState(ppFineSharp.get());
+		list->SetComputeRootDescriptorTable(0, tableHandle(kPpTableFineFromOutput));
+		list->Dispatch((displayWidth + 7) / 8, (displayHeight + 7) / 8, 1);
+
+		const D3D12_RESOURCE_BARRIER b2[2] = {
+			Transition(ppScratchB.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+			Transition(a_output, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)
+		};
+		list->ResourceBarrier(2, b2);
+		list->CopyResource(a_output, ppScratchB.get());
+
+		const D3D12_RESOURCE_BARRIER b3[2] = {
+			Transition(ppScratchB.get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
+			Transition(a_output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)
+		};
+		list->ResourceBarrier(2, b3);
+	}
 }
 
 // ---------------------------------------------------------------------------------------

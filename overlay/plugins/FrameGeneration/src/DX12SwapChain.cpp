@@ -694,6 +694,7 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 	packet.frameUpscaled = upscaling->frameUpscaled[frameIndex];
 	packet.upscaleJitterX = upscaling->externalFrame.jitterX;
 	packet.upscaleJitterY = upscaling->externalFrame.jitterY;
+	packet.postProcess = upscaling->settings.postProcess;
 	packet.ffx.sendHudlessFrame = upscaling->settings.sendHudlessFrame;
 	if (upscaling->activeFrameGenType == Upscaling::FrameGenType::kFSR3)
 		FidelityFX::CaptureGameState(packet.ffx);
@@ -964,7 +965,7 @@ bool DX12SwapChain::PresentDisplaySide(const FramePacket& a_packet)
 	if (presentPass) {
 		upscaledFrame = upscaleLanes && a_packet.frameUpscaled && secondaryUpscale->FinishSubmit(slot);
 		secondaryUpscale->RecordPresent(commandLists[slot].get(), slot, upscaledFrame, backBuffer,
-			a_packet.hasIsotopeMapping ? &a_packet.isotopeMapping : nullptr);
+			a_packet.hasIsotopeMapping ? &a_packet.isotopeMapping : nullptr, &a_packet.postProcess);
 	}
 
 	// Transfer frame to swap chain buffer (single-GPU path). Back buffers in another format than the

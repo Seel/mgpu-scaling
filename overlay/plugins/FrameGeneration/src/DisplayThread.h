@@ -36,6 +36,7 @@
 
 #include "CrossAdapterBridge.h"
 #include "FidelityFX.h"
+#include "PostProcessSettings.h"
 
 // Layout-identical to fo4hdr::CompositionConstants (48 bytes) exported by FO4Isotope_GetLastPresentationMapping.
 struct IsotopePresentationMapping
@@ -74,6 +75,7 @@ struct FramePacket
 	float upscaleJitterY = 0.0f;
 	bool hasIsotopeMapping = false;    // FO4Isotope_GetLastPresentationMapping populated isotopeMapping
 	IsotopePresentationMapping isotopeMapping{};
+	PostProcessSettings postProcess{};  // live snapshot for RecordPresent (color grading on scene, UI & native frames)
 	FidelityFX::FrameInputs ffx{};     // the game-state part (FidelityFX::CaptureGameState)
 };
 

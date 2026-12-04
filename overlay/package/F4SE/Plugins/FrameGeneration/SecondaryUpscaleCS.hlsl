@@ -40,7 +40,35 @@ cbuffer IsotopeMap : register(b1)
 	uint IsoAssumedContent;
 	float IsoArmorPeakUiRelative;
 };
+cbuffer ColorGrade : register(b2)
+{
+	float GradeVibrance;    // -1 .. 1 (0 = off)
+	float GradeSaturation;  // -1 .. 1 (0 = off)
+	uint GradeFlags;        // bit 0: write graded upscaled to HudlessOutput (Composite)
+	                        // bit 1: BT.2020 luma weights (HDR10 PQ)
+	                        // bit 2: linear HDR (scRGB FP16: scale-invariant sat, no upper clamp)
+	uint GradeReserved;
+};
 static const uint2 DisplaySize = uint2(DISPLAY_WIDTH, DISPLAY_HEIGHT);
+
+float3 ApplyColorGrade(float3 a_color)
+{
+	if (GradeVibrance == 0.0f && GradeSaturation == 0.0f)
+		return a_color;
+
+	const float3 lumaW = (GradeFlags & 2u) != 0u ? float3(0.2627f, 0.6780f, 0.0593f) : float3(0.2126f, 0.7152f, 0.0722f);
+	const float luma = dot(a_color, lumaW);
+	const float maxC = max(a_color.r, max(a_color.g, a_color.b));
+	const float minC = min(a_color.r, min(a_color.g, a_color.b));
+
+	const bool linearHdr = (GradeFlags & 4u) != 0u;
+	const float sat = linearHdr ? saturate((maxC - minC) / max(maxC, 1.0e-5f)) : saturate(maxC - minC);
+
+	const float vibFactor = 1.0f + GradeVibrance * (1.0f - sat);
+	const float satFactor = 1.0f + GradeSaturation;
+	const float3 graded = lerp(luma.xxx, a_color, max(vibFactor * satFactor, 0.0f));
+	return linearHdr ? max(graded, 0.0f) : saturate(graded);
+}
 
 Texture2D<float4> Scene : register(t0);     // the render-resolution scene (the lane both GPUs have)
 Texture2D<float4> Final : register(t1);     // Composite: the finished frame from the render GPU
@@ -166,7 +194,10 @@ float EstimateUiTransmission(uint2 a_gtid, float3 a_bg, float3 a_final, float a_
 	if (!inBounds)
 		return;
 	const float transmission = EstimateUiTransmission(a_gtid.xy, background, final, alpha);
-	Output[a_id.xy] = float4(saturate(final + (upscaled - background) * transmission), 1.0);
+	const float3 composited = saturate(final + (upscaled - background) * transmission);
+	Output[a_id.xy] = float4(ApplyColorGrade(composited), 1.0);
+	if ((GradeFlags & 1u) != 0u)
+		HudlessOutput[a_id.xy] = float4(ApplyColorGrade(upscaled), 1.0);
 #else
 	if (!inBounds)
 		return;
@@ -176,7 +207,10 @@ float EstimateUiTransmission(uint2 a_gtid, float3 a_bg, float3 a_final, float a_
 	float3 coverage = change / room;
 	float alpha = saturate(max(coverage.r, max(coverage.g, coverage.b)));
 
-	Output[a_id.xy] = float4(final + (upscaled - background) * (1.0 - alpha), 1.0);
+	const float3 composited = final + (upscaled - background) * (1.0 - alpha);
+	Output[a_id.xy] = float4(ApplyColorGrade(composited), 1.0);
+	if ((GradeFlags & 1u) != 0u)
+		HudlessOutput[a_id.xy] = float4(ApplyColorGrade(upscaled), 1.0);
 #endif
 }
 
@@ -184,7 +218,7 @@ float EstimateUiTransmission(uint2 a_gtid, float3 a_bg, float3 a_final, float a_
 {
 	if (any(a_id.xy >= DisplaySize))
 		return;
-	Output[a_id.xy] = float4(Final.Load(int3(a_id.xy, 0)).rgb, 1.0);
+	Output[a_id.xy] = float4(ApplyColorGrade(Final.Load(int3(a_id.xy, 0)).rgb), 1.0);
 }
 
 // --- FO4Isotope presentation mapping (matches PresentPixels.ps.hlsl / DisplayMath.hlsli) ---
@@ -345,6 +379,7 @@ float3 ApplyIsotopePresentation(float3 a_light, uint a_sourceDomain)
 	if (!inBounds)
 		return;
 	const float transmission = EstimateUiTransmission(a_gtid.xy, background, final, alpha);
-	Output[a_id.xy] = float4(saturate(final + (upscaled - background) * transmission), 1.0f);
-	HudlessOutput[a_id.xy] = float4(upscaled, 1.0f);
+	const float3 composited = saturate(final + (upscaled - background) * transmission);
+	Output[a_id.xy] = float4(ApplyColorGrade(composited), 1.0f);
+	HudlessOutput[a_id.xy] = float4(ApplyColorGrade(upscaled), 1.0f);
 }

@@ -187,6 +187,21 @@ void Upscaling::LoadSettings()
 	settings.displayThread = ini.GetBoolValue(section, "bDisplayThread", true);
 	settings.measureUITiles = ini.GetBoolValue(section, "bMeasureUITiles", false);
 
+	const char* ppSection = mgpu::kPostProcessSection;
+	auto& pp = settings.postProcess;
+	pp.enabled = ini.GetBoolValue(ppSection, "bEnablePostProcess", true);
+	pp.slowSharpEnable = ini.GetBoolValue(ppSection, "bSlowSharpEnable", false);
+	pp.slowSharpIntensity = std::clamp(static_cast<float>(ini.GetDoubleValue(ppSection, "fSlowSharpIntensity", 0.5)), 0.0f, 2.0f);
+	pp.slowSharpThreshold = std::clamp(static_cast<float>(ini.GetDoubleValue(ppSection, "fSlowSharpThreshold", 0.1)), 0.01f, 0.5f);
+	pp.slowSharpRadius = std::clamp(static_cast<int>(ini.GetLongValue(ppSection, "iSlowSharpRadius", 8)), 1, 16);
+	pp.fineSharpEnable = ini.GetBoolValue(ppSection, "bFineSharpEnable", false);
+	pp.fineSharpStrength = std::clamp(static_cast<float>(ini.GetDoubleValue(ppSection, "fFineSharpStrength", 0.7)), 0.0f, 1.5f);
+	pp.fineSharpDepthMask = ini.GetBoolValue(ppSection, "bFineSharpDepthMask", true);
+	pp.fineSharpLocalContrast = ini.GetBoolValue(ppSection, "bFineSharpLocalContrast", true);
+	pp.fineSharpLumaOnly = ini.GetBoolValue(ppSection, "bFineSharpLumaOnly", true);
+	pp.vibrance = std::clamp(static_cast<float>(ini.GetDoubleValue(ppSection, "fVibrance", 0.0)), -1.0f, 1.0f);
+	pp.saturation = std::clamp(static_cast<float>(ini.GetDoubleValue(ppSection, "fSaturation", 0.0)), -1.0f, 1.0f);
+
 	static bool loggedOnce = false;
 	if (!loggedOnce) {
 		REX::INFO("[Frame Generation] bFrameGenerationMode: {}", settings.frameGenerationMode);
@@ -218,6 +233,12 @@ void Upscaling::LoadSettings()
 		REX::INFO("[Frame Generation] iDirectGPUCopyRoute: {} (0=D3D12 GPU upload heaps when the display GPU offers them, "
 				  "else Vulkan; 1=Vulkan)",
 			settings.directGpuCopyRoute);
+		REX::INFO("[PostProcess] enabled={} | SlowSharp: enable={} intensity={:.2f} threshold={:.2f} radius={} | "
+				  "FineSharp: enable={} strength={:.2f} depthMask={} localContrast={} lumaOnly={} | "
+				  "vibrance={:.2f} saturation={:.2f}",
+			pp.enabled, pp.slowSharpEnable, pp.slowSharpIntensity, pp.slowSharpThreshold, pp.slowSharpRadius,
+			pp.fineSharpEnable, pp.fineSharpStrength, pp.fineSharpDepthMask, pp.fineSharpLocalContrast, pp.fineSharpLumaOnly,
+			pp.vibrance, pp.saturation);
 		loggedOnce = true;
 	}
 }

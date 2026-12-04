@@ -30,6 +30,7 @@ namespace mgpu
 	inline constexpr const char* kUserSettings = "Data\\MCM\\Settings\\MGPUScaling.ini";
 	inline constexpr const char* kFrameGenerationSection = "FrameGeneration";
 	inline constexpr const char* kUpscalingSection = "Upscaling";
+	inline constexpr const char* kPostProcessSection = "PostProcess";
 
 	// Both files into a_ini, defaults first.
 	void LoadSettings(CSimpleIniA& a_ini);
