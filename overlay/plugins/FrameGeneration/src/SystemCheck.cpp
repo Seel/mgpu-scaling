@@ -53,6 +53,7 @@ namespace syscheck
 
 		// THREAD_BASIC_INFORMATION (NtQueryInformationThread, class 0): the thread's affinity mask.
 		constexpr ULONG kThreadBasicInformation = 0;
+		constexpr ULONG kThreadQuerySetWin32StartAddress = 9;
 		struct ThreadBasic
 		{
 			LONG exitStatus;
@@ -254,9 +255,34 @@ namespace syscheck
 			return (count == 1 ? "CPU " : "CPUs ") + out;
 		}
 
+		std::string ModuleOfAddress(const void* a_address)
+		{
+			if (!a_address)
+				return {};
+			HMODULE mod = nullptr;
+			if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+					reinterpret_cast<LPCWSTR>(a_address), &mod) ||
+				!mod)
+				return {};
+			wchar_t path[MAX_PATH]{};
+			const DWORD len = GetModuleFileNameW(mod, path, MAX_PATH);
+			if (!len)
+				return {};
+			path[MAX_PATH - 1] = L'\0';
+			const DWORD limit = (std::min)(len, static_cast<DWORD>(MAX_PATH - 1));
+			const wchar_t* name = path;
+			for (DWORD i = 0; i < limit; ++i) {
+				if (path[i] == L'\\' || path[i] == L'/')
+					name = path + i + 1;
+			}
+			const auto offset = reinterpret_cast<std::uintptr_t>(a_address) - reinterpret_cast<std::uintptr_t>(mod);
+			return std::format("{}+{:#x}", Narrow(name), offset);
+		}
+
 		// The process's threads: how many, the process mask, and the busiest since the last line with their
-		// CPU share, the cores they may run on, priority and name. (2026-11-09: in slow sessions the game's
-		// helper work ran on one core; this shows whether its threads are pinned.)
+		// CPU share, the cores they may run on, priority, name and start module. (2026-11-09: in slow
+		// sessions the game's helper work ran on one core; this shows whether its threads are pinned and
+		// which DLL owns each busy thread.)
 		std::string Threads(State& a_s, double a_wallSeconds)
 		{
 			DWORD_PTR processMask = 0, systemMask = 0;
@@ -271,6 +297,7 @@ namespace syscheck
 				double percent;
 				KAFFINITY affinity;
 				int priority;
+				const void* startAddress;
 				std::string name;
 			};
 			std::vector<Row> rows;
@@ -294,19 +321,26 @@ namespace syscheck
 					cpuNow[entry.th32ThreadID] = cpu;
 					const auto previous = a_s.threadCpu.find(entry.th32ThreadID);
 					if (previous != a_s.threadCpu.end() && a_wallSeconds > 0.0 && cpu >= previous->second) {
-						Row row{ entry.th32ThreadID, static_cast<double>(cpu - previous->second) / 1e7 / a_wallSeconds * 100.0, 0,
-							GetThreadPriority(thread), {} };
-						ThreadBasic basic{};
-						if (a_s.queryThread && a_s.queryThread(thread, kThreadBasicInformation, &basic, sizeof(basic), nullptr) >= 0)
-							row.affinity = basic.affinity;
-						PWSTR description = nullptr;
-						if (SUCCEEDED(GetThreadDescription(thread, &description)) && description) {
-							row.name = Narrow(description);
-							LocalFree(description);
+						const double percent = static_cast<double>(cpu - previous->second) / 1e7 / a_wallSeconds * 100.0;
+						if (percent >= 3.0) {
+							Row row{ entry.th32ThreadID, percent, 0, GetThreadPriority(thread), nullptr, {} };
+							if (a_s.queryThread) {
+								ThreadBasic basic{};
+								if (a_s.queryThread(thread, kThreadBasicInformation, &basic, sizeof(basic), nullptr) >= 0)
+									row.affinity = basic.affinity;
+								PVOID startAddress = nullptr;
+								if (a_s.queryThread(thread, kThreadQuerySetWin32StartAddress, &startAddress, sizeof(startAddress), nullptr) >= 0)
+									row.startAddress = startAddress;
+							}
+							PWSTR description = nullptr;
+							if (SUCCEEDED(GetThreadDescription(thread, &description)) && description) {
+								row.name = Narrow(description);
+								LocalFree(description);
+							}
+							if (row.id == a_s.thread)
+								row.name = "game thread";
+							rows.push_back(std::move(row));
 						}
-						if (row.id == a_s.thread)
-							row.name = "game thread";
-						rows.push_back(std::move(row));
 					}
 				}
 				CloseHandle(thread);
@@ -316,11 +350,13 @@ namespace syscheck
 
 			std::sort(rows.begin(), rows.end(), [](const Row& a_left, const Row& a_right) { return a_left.percent > a_right.percent; });
 			std::string busiest;
-			for (size_t index = 0; index < rows.size() && index < 8 && rows[index].percent >= 3.0; ++index) {
+			for (size_t index = 0; index < rows.size() && index < 8; ++index) {
 				const auto& row = rows[index];
-				busiest += std::format("{}{} {:.0f}% on {}{}{}", busiest.empty() ? "" : "; ", row.id, row.percent,
+				const std::string mod = ModuleOfAddress(row.startAddress);
+				busiest += std::format("{}{} {:.0f}% on {}{}{}{}", busiest.empty() ? "" : "; ", row.id, row.percent,
 					Cpus(row.affinity, processMask), row.priority != THREAD_PRIORITY_NORMAL ? std::format(" prio {}", row.priority) : "",
-					row.name.empty() ? "" : " \"" + row.name + "\"");
+					row.name.empty() ? "" : " \"" + row.name + "\"",
+					mod.empty() ? "" : " [" + mod + "]");
 			}
 			return std::format("{} threads, process on {} | busiest: {}", count, Cpus(processMask, systemMask),
 				busiest.empty() ? "none over 3%" : busiest);

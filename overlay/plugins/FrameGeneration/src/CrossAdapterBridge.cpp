@@ -1201,26 +1201,55 @@ bool CrossAdapterBridge::AddDirectLane(Lane& a_lane, UINT64 a_heapSize)
 
 	void* mapped = nullptr;
 	int peerLane = -1;
+	winrt::com_ptr<ID3D12Device3> deviceA3;
+	HRESULT hr = deviceA->QueryInterface(IID_PPV_ARGS(deviceA3.put()));
+	if (FAILED(hr))
+		return failed("ID3D12Device3 on the render GPU", hr);
+
 	if (directRoute == DirectRoute::kUploadHeap) {
-		const HRESULT hrBlock = CreateUploadHeapBlock(a_lane, a_heapSize, mapped);
-		if (FAILED(hrBlock) || !mapped)
-			return failed("the display GPU's GPU upload heap (D3D12)", FAILED(hrBlock) ? hrBlock : E_FAIL);
+		// AMD's D3D12 driver sub-allocates small GPU upload heaps (e.g. the 0.2 MB UI tile map)
+		// inside a larger slab, causing NVIDIA's OpenExistingHeapFromAddress to return E_INVALIDARG.
+		// Retry with progressively larger heap sizes until it gets a standalone mapping.
+		constexpr UINT64 kMinSizes[] = { 4ull * 1024ull * 1024ull, 16ull * 1024ull * 1024ull, 48ull * 1024ull * 1024ull };
+		UINT64 lastAlloc = 0;
+		HRESULT hrOpen = E_FAIL;
+		for (UINT64 minSize : kMinSizes) {
+			const UINT64 allocSize = (std::max)(a_heapSize, minSize);
+			if (allocSize == lastAlloc)
+				continue;
+			lastAlloc = allocSize;
+			a_lane.blockB = nullptr;
+			a_lane.blockHeapB = nullptr;
+			a_lane.peerHeapA = nullptr;
+			mapped = nullptr;
+
+			const HRESULT hrBlock = CreateUploadHeapBlock(a_lane, a_heapSize, allocSize, mapped);
+			if (FAILED(hrBlock) || !mapped)
+				return failed("the display GPU's GPU upload heap (D3D12)", FAILED(hrBlock) ? hrBlock : E_FAIL);
+
+			hrOpen = deviceA3->OpenExistingHeapFromAddress(mapped, IID_PPV_ARGS(a_lane.peerHeapA.put()));
+			if (SUCCEEDED(hrOpen)) {
+				REX::INFO("[FG-GPU1] direct GPU copy: lane '{}': {:.1f} MB GPU upload heap on the display GPU (VRAM, CPU-visible, "
+						  "mapped at {}), read in place",
+					a_lane.name, static_cast<double>(allocSize) / (1024.0 * 1024.0), mapped);
+				break;
+			}
+			if (hrOpen != E_INVALIDARG)
+				break;
+		}
+		if (FAILED(hrOpen))
+			return failed("OpenExistingHeapFromAddress on the render GPU", hrOpen);
+		a_lane.peerMapped = static_cast<const volatile std::uint8_t*>(mapped);
 	} else {
 		peerLane = peer.AddLane(a_lane.name.c_str(), a_heapSize, a_lane.slotStride, a_lane.bytes, mapped,
 			a_lane.landingHeapB);
 		if (peerLane < 0 || !mapped || !a_lane.landingHeapB)
 			return failed("the display GPU's VRAM block (Vulkan)", E_FAIL);
-	}
-	a_lane.peerMapped = static_cast<const volatile std::uint8_t*>(mapped);
-
-	// The render GPU opens the block's CPU address as if it were system memory; its copy engine's writes
-	// then go to the display GPU's BAR.
-	winrt::com_ptr<ID3D12Device3> deviceA3;
-	HRESULT hr = deviceA->QueryInterface(IID_PPV_ARGS(deviceA3.put()));
-	if (SUCCEEDED(hr))
+		a_lane.peerMapped = static_cast<const volatile std::uint8_t*>(mapped);
 		hr = deviceA3->OpenExistingHeapFromAddress(mapped, IID_PPV_ARGS(a_lane.peerHeapA.put()));
-	if (FAILED(hr))
-		return failed("OpenExistingHeapFromAddress on the render GPU", hr);
+		if (FAILED(hr))
+			return failed("OpenExistingHeapFromAddress on the render GPU", hr);
+	}
 	const D3D12_HEAP_DESC peerDesc = a_lane.peerHeapA->GetDesc();
 	if (peerDesc.SizeInBytes < a_heapSize)
 		return failed("the render GPU's view of the block (too small)", E_FAIL);
@@ -1252,7 +1281,7 @@ bool CrossAdapterBridge::AddDirectLane(Lane& a_lane, UINT64 a_heapSize)
 	return true;
 }
 
-HRESULT CrossAdapterBridge::CreateUploadHeapBlock(Lane& a_lane, UINT64 a_heapSize, void*& a_mapped)
+HRESULT CrossAdapterBridge::CreateUploadHeapBlock(Lane& a_lane, UINT64 a_heapSize, UINT64 a_allocSize, void*& a_mapped)
 {
 	// VRAM that B's D3D12 maps for the CPU through the resizable BAR (D3D12_HEAP_TYPE_GPU_UPLOAD). A's copy
 	// engine writes it through that mapping; B's copy queue reads it like any of its own buffers, at VRAM
@@ -1261,7 +1290,7 @@ HRESULT CrossAdapterBridge::CreateUploadHeapBlock(Lane& a_lane, UINT64 a_heapSiz
 	// queue, the check value visible through the mapping the moment A's fence completed, and the heap kept
 	// its address under 19.5 GiB of VRAM pressure on the 16 GB card.
 	D3D12_HEAP_DESC heapDesc{};
-	heapDesc.SizeInBytes = a_heapSize;
+	heapDesc.SizeInBytes = a_allocSize;
 	heapDesc.Properties.Type = D3D12_HEAP_TYPE_GPU_UPLOAD;
 	heapDesc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
 	HRESULT hr = deviceB->CreateHeap(&heapDesc, IID_PPV_ARGS(a_lane.blockHeapB.put()));
@@ -1292,9 +1321,6 @@ HRESULT CrossAdapterBridge::CreateUploadHeapBlock(Lane& a_lane, UINT64 a_heapSiz
 	hr = a_lane.blockB->Map(0, nullptr, &a_mapped);
 	if (FAILED(hr))
 		return hr;
-	REX::INFO("[FG-GPU1] direct GPU copy: lane '{}': {:.1f} MB GPU upload heap on the display GPU (VRAM, CPU-visible, "
-			  "mapped at {}), read in place",
-		a_lane.name, static_cast<double>(a_heapSize) / (1024.0 * 1024.0), a_mapped);
 	return S_OK;
 }
 
@@ -1718,7 +1744,7 @@ HRESULT CrossAdapterBridge::TransferGroup(ID3D12Fence* a_producerFenceA, UINT64 
 }
 
 HRESULT CrossAdapterBridge::Transfer(ID3D12Fence* a_producerFenceA, UINT64 a_producerValue, UINT a_slot,
-	LARGE_INTEGER a_presentQpc)
+	LARGE_INTEGER a_presentQpc, uint32_t a_skipLaneMask)
 {
 	if (!active)
 		return E_FAIL;
@@ -1734,6 +1760,8 @@ HRESULT CrossAdapterBridge::Transfer(ID3D12Fence* a_producerFenceA, UINT64 a_pro
 	if (FAILED(hr))
 		return hr;
 
+	slotSkipLaneMask[a_slot] = a_skipLaneMask;
+
 	// The finished frame is only final now. A frame whose early hooks did not run also copies
 	// its remaining lanes here, so the transport never depends on them having run.
 	hr = copyQueueA->Wait(a_producerFenceA, a_producerValue);
@@ -1743,11 +1771,12 @@ HRESULT CrossAdapterBridge::Transfer(ID3D12Fence* a_producerFenceA, UINT64 a_pro
 	}
 
 	// Whatever is left crosses in the Present phase, including early-timing lanes whose hooks
-	// did not run; the last one resolves the slot's copy timestamps.
+	// did not run; the last one resolves the slot's copy timestamps. Skipped lanes (e.g. full
+	// final frame on UI-tile frames, or tile lanes on full frames) are omitted.
 	size_t firstIndex = lanes.size();
 	size_t lastIndex = 0;
 	for (size_t index = 0; index < lanes.size(); ++index) {
-		if (laneFrame[index] == transferValue)
+		if (laneFrame[index] == transferValue || (a_skipLaneMask & (1u << index)) != 0)
 			continue;
 		if (firstIndex == lanes.size())
 			firstIndex = index;
@@ -1755,7 +1784,7 @@ HRESULT CrossAdapterBridge::Transfer(ID3D12Fence* a_producerFenceA, UINT64 a_pro
 	}
 
 	for (size_t index = 0; index < lanes.size(); ++index) {
-		if (laneFrame[index] == transferValue)
+		if (laneFrame[index] == transferValue || (a_skipLaneMask & (1u << index)) != 0)
 			continue;
 		hr = SubmitLane(lanes[index], index, a_slot, kMarkPresent, index == firstIndex, index == lastIndex);
 		if (FAILED(hr))
@@ -1932,19 +1961,22 @@ HRESULT CrossAdapterBridge::Unpack(UINT a_slot, UINT64 a_frame, int a_backBuffer
 
 	// Whatever the early hooks did not already read, in the order the lanes become available:
 	// the finished frame is registered first (at interop creation) but is the last to cross.
+	const uint32_t skipMask = slotSkipLaneMask[a_slot];
 	std::array<size_t, kMaxLanes> order{};
 	size_t orderCount = 0;
 	for (size_t pass = 0; pass < 2; ++pass) {
 		for (size_t index = 0; index < lanes.size(); ++index) {
 			const bool present = lanes[index].timing == LaneTiming::kPresent;
-			if (present != (pass == 1) || laneUnpackFrame[index] == frame)
+			if (present != (pass == 1) || laneUnpackFrame[index] == frame || (skipMask & (1u << index)) != 0)
 				continue;
 			order[orderCount++] = index;
 		}
 	}
-	hr = SubmitUnpackLanes(a_slot, order.data(), orderCount, kMarkPresent, true, a_backBufferLane, a_backBuffer);
-	if (FAILED(hr))
-		return hr;
+	if (orderCount > 0) {
+		hr = SubmitUnpackLanes(a_slot, order.data(), orderCount, kMarkPresent, true, a_backBufferLane, a_backBuffer);
+		if (FAILED(hr))
+			return hr;
+	}
 
 	// The staging slot has been read: the render GPU may overwrite it. Then let the direct
 	// queue (FFX prepare, present) start on this frame - after the depth rebuild, which is
@@ -2216,10 +2248,13 @@ void CrossAdapterBridge::RecordUnpack(ID3D12GraphicsCommandList* a_listB, UINT a
 	if (!active || !a_listB || a_slot >= kSlots)
 		return;
 
+	const uint32_t skipMask = slotSkipLaneMask[a_slot];
 	std::vector<D3D12_RESOURCE_BARRIER> before;
 	std::vector<D3D12_RESOURCE_BARRIER> after;
-	for (auto& lane : lanes) {
-		if (auto* mirror = lane.mirrorB[a_slot].get()) {
+	for (size_t index = 0; index < lanes.size(); ++index) {
+		if ((skipMask & (1u << index)) != 0)
+			continue;
+		if (auto* mirror = lanes[index].mirrorB[a_slot].get()) {
 			before.push_back(Transition(mirror, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST));
 			after.push_back(Transition(mirror, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON));
 		}
@@ -2228,7 +2263,10 @@ void CrossAdapterBridge::RecordUnpack(ID3D12GraphicsCommandList* a_listB, UINT a
 		return;
 
 	a_listB->ResourceBarrier(static_cast<UINT>(before.size()), before.data());
-	for (auto& lane : lanes) {
+	for (size_t index = 0; index < lanes.size(); ++index) {
+		if ((skipMask & (1u << index)) != 0)
+			continue;
+		auto& lane = lanes[index];
 		auto* mirror = lane.mirrorB[a_slot].get();
 		if (!mirror)
 			continue;
@@ -2810,6 +2848,7 @@ void CrossAdapterBridge::Shutdown() noexcept
 	extentHeight = 0;
 	slotExtentWidth = {};
 	slotExtentHeight = {};
+	slotSkipLaneMask = {};
 	slotLastLaneValue = {};
 	slotPresentQpc = {};
 	frameStarted = false;

@@ -180,12 +180,16 @@ void Upscaling::LoadSettings()
 	settings.fsrRuntime = std::clamp(static_cast<int>(ini.GetLongValue(section, "iFSRRuntime", 1)), 0, 1);
 	settings.fsrSwapChainProvider = std::clamp(static_cast<int>(ini.GetLongValue(section, "iFSRSwapChainProvider", 0)), 0, 1);
 	settings.fsrFrameGenProvider = std::clamp(static_cast<int>(ini.GetLongValue(section, "iFSRFrameGenProvider", 0)), 0, 1);
-	settings.extraFrameInFlight = ini.GetBoolValue(section, "bExtraFrameInFlight", false);
+	settings.fsrReduceCpuSpin = ini.GetBoolValue(section, "bFSRReduceCpuSpin", true);
+	settings.renderGPUPresent = ini.GetBoolValue(section, "bRenderGPUPresent", true);
+	settings.extraFrameInFlight = ini.GetBoolValue(section, "bExtraFrameInFlight", true);
 	settings.directGpuCopy = ini.GetBoolValue(section, "bDirectGPUCopy", false);
 	settings.directGpuCopyRoute = std::clamp(static_cast<int>(ini.GetLongValue(section, "iDirectGPUCopyRoute", 0)), 0, 1);
 	// Hidden test switches: only in a hand-edited MGPUScaling.ini.
 	settings.displayThread = ini.GetBoolValue(section, "bDisplayThread", true);
 	settings.measureUITiles = ini.GetBoolValue(section, "bMeasureUITiles", false);
+	settings.sendUITilesOnly = ini.GetBoolValue(section, "bSendUITilesOnly", false);
+	settings.uiTileBudgetPercent = std::clamp(static_cast<int>(ini.GetLongValue(section, "iUITileBudgetPercent", 15)), 5, 50);
 
 	const char* ppSection = mgpu::kPostProcessSection;
 	auto& pp = settings.postProcess;
@@ -223,8 +227,10 @@ void Upscaling::LoadSettings()
 				  "2=half-res depth and motion vectors)",
 			settings.halfResDepthMV);
 		REX::INFO("[Frame Generation] iFSRRuntime: {} (0=FidelityFX SDK 1.1.4 / FSR 3.1.4, 1=FSR SDK 2.4, newest provider offered) "
-				  "iFSRSwapChainProvider: {} iFSRFrameGenProvider: {} (0=newest offered, 1=newest 3.x)",
-			settings.fsrRuntime, settings.fsrSwapChainProvider, settings.fsrFrameGenProvider);
+				  "iFSRSwapChainProvider: {} iFSRFrameGenProvider: {} (0=newest offered, 1=newest 3.x) bFSRReduceCpuSpin: {}",
+			settings.fsrRuntime, settings.fsrSwapChainProvider, settings.fsrFrameGenProvider, settings.fsrReduceCpuSpin);
+		REX::INFO("[Frame Generation] bRenderGPUPresent: {} (borderless windowed: 16x16 hidden D3D11 Present on the render GPU every frame for driver frame boundaries)",
+			settings.renderGPUPresent);
 		REX::INFO("[Frame Generation] bExtraFrameInFlight: {} (second-GPU mode: 3 frames in flight instead of 2, +1 frame latency)",
 			settings.extraFrameInFlight);
 		REX::INFO("[Frame Generation] bDirectGPUCopy: {} (second-GPU mode, experimental: the render GPU writes straight into "
@@ -233,6 +239,9 @@ void Upscaling::LoadSettings()
 		REX::INFO("[Frame Generation] iDirectGPUCopyRoute: {} (0=D3D12 GPU upload heaps when the display GPU offers them, "
 				  "else Vulkan; 1=Vulkan)",
 			settings.directGpuCopyRoute);
+		REX::INFO("[Frame Generation] bSendUITilesOnly: {} iUITileBudgetPercent: {}% (second-GPU FSR 4.1 mode: send only "
+				  "dirty 32x32 UI tiles instead of the full 4K final frame)",
+			settings.sendUITilesOnly, settings.uiTileBudgetPercent);
 		REX::INFO("[PostProcess] enabled={} | SlowSharp: enable={} intensity={:.2f} threshold={:.2f} radius={} | "
 				  "FineSharp: enable={} strength={:.2f} depthMask={} localContrast={} lumaOnly={} | "
 				  "vibrance={:.2f} saturation={:.2f}",
@@ -303,9 +312,9 @@ void Upscaling::CreateFrameGenerationResources()
 				  "so the HUD is interpolated with the scene unless its motion vectors are frozen");
 	const UINT halfWidth = (laneWidth + 1) / 2;
 	const UINT halfHeight = (laneHeight + 1) / 2;
-	int sceneLane = -1;
-	int depthLane = -1;
-	int motionLane = -1;
+	sceneLane = -1;
+	depthLane = -1;
+	motionLane = -1;
 
 	// Query kFrameBuffer's actual texture format: under native HDR mods that wrap the swap chain with
 	// an FP16 proxy (e.g. FO4Isotope's PresentationSwapChain), kFrameBuffer is R16G16B16A16_FLOAT while
@@ -550,6 +559,8 @@ void Upscaling::CreateFrameGenerationResources()
 			secondaryUpscale->Fail("the scene, depth and motion-vector lanes could not be set up");
 		else if (!CreateSceneBlit(frameBufferFormat))
 			secondaryUpscale->Fail("SecondaryUpscaleCS.hlsl (Blit) did not compile on the render GPU");
+		else if (settings.sendUITilesOnly)
+			CreateUITilePackResources(frameBufferFormat);
 	}
 	if (dx12SwapChain->secondaryGPU && dx12SwapChain->swapChain && !hudlessActive) {
 		// FSR3 treats an empty HUDLessColor as "use the back buffer", so the UI is
@@ -753,7 +764,9 @@ void Upscaling::PostAlpha()
 
 void Upscaling::ZeroHudMotionVectors(ID3D11DeviceContext* a_context)
 {
-	if (!settings.freezeHudMotionVectors)
+	// Only needed when bSendHudlessFrame = 0 (HUD interpolated with the scene); when a UI-free
+	// HUD-less frame is sent, zeroing fixed HUD rects would only degrade background motion vectors.
+	if (!settings.freezeHudMotionVectors || (hudlessActive && settings.sendHudlessFrame))
 		return;
 
 	auto dx12SwapChain = DX12SwapChain::GetSingleton();
@@ -1116,7 +1129,7 @@ void Upscaling::PostDisplay(float a_preWidthRatio, float a_preHeightRatio)
 		frameSceneDomain[fi] = 0;
 		LatchLaneExtent();
 		// Rendered for upscaling at a size the lanes hold (the extent is that size then).
-		const bool canBlit = sceneBlitCS && sceneBlitTarget;
+		const bool canBlit = sceneBlitCS != nullptr && sceneBlitConstants != nullptr;
 		const bool scaled = frame.valid && frame.active && frame.width == extentWidth && frame.height == extentHeight;
 		if (scaled) {
 			frame.captured = true;
@@ -1231,12 +1244,21 @@ bool Upscaling::CreateSceneBlit(DXGI_FORMAT a_format)
 		sceneBlitConstantsHeight = 0;
 	}
 
+	sceneBlitFormat = format;
+	return true;
+}
+
+bool Upscaling::EnsureSceneBlitTarget()
+{
+	if (sceneBlitTarget)
+		return true;
+	auto dx12SwapChain = DX12SwapChain::GetSingleton();
 	D3D11_TEXTURE2D_DESC desc{};
 	desc.Width = dx12SwapChain->swapChainDesc.Width;
 	desc.Height = dx12SwapChain->swapChainDesc.Height;
 	desc.MipLevels = 1;
 	desc.ArraySize = 1;
-	desc.Format = format;
+	desc.Format = sceneBlitFormat;
 	desc.SampleDesc.Count = 1;
 	desc.Usage = D3D11_USAGE_DEFAULT;
 	desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
@@ -1258,6 +1280,60 @@ void Upscaling::FillFrameBufferFromScene(ID3D11DeviceContext* a_context, ID3D11R
 	// upscale writes it at this point of the frame.
 	a_context->OMSetRenderTargets(0, nullptr, nullptr);
 
+	// Prefer writing directly into kFrameBuffer's UAV (avoids allocating a 4K intermediate texture
+	// and copying 33-66 MB back every frame). Under FO4Isotope, require FO4Isotope_SupportsDirectUavSceneWrite
+	// so SharedUiSeed still runs (sharedUiEncoded = 1); older FO4Isotope builds fall back to
+	// sceneBlitTarget + CopyResource so HUD colors stay accurate.
+	static const bool directBlitAllowed = []() {
+		HMODULE mod = GetModuleHandleA("FO4Isotope.dll");
+		if (!mod)
+			return true;
+		using PFN_SupportsDirectUav = bool (*)() noexcept;
+		auto fn = reinterpret_cast<PFN_SupportsDirectUav>(GetProcAddress(mod, "FO4Isotope_SupportsDirectUavSceneWrite"));
+		return fn && fn();
+	}();
+	ID3D11UnorderedAccessView* targetUAV = nullptr;
+	bool needsCopyBack = false;
+	if (directBlitAllowed && !settings.measureUITiles && a_frameBuffer) {
+		if (directBlitFrameBuffer != a_frameBuffer) {
+			directBlitFrameBuffer = a_frameBuffer;
+			directBlitUAV = nullptr;
+			winrt::com_ptr<ID3D11Texture2D> fbTex;
+			if (SUCCEEDED(a_frameBuffer->QueryInterface(IID_PPV_ARGS(fbTex.put()))) && fbTex) {
+				D3D11_TEXTURE2D_DESC fbDesc{};
+				fbTex->GetDesc(&fbDesc);
+				if ((fbDesc.BindFlags & D3D11_BIND_UNORDERED_ACCESS) != 0 &&
+					fbDesc.Width == dx12SwapChain->swapChainDesc.Width &&
+					fbDesc.Height == dx12SwapChain->swapChainDesc.Height) {
+					winrt::com_ptr<ID3D11Device> device;
+					a_context->GetDevice(device.put());
+					D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+					uavDesc.Format = fbDesc.Format;
+					uavDesc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+					if (device && SUCCEEDED(device->CreateUnorderedAccessView(fbTex.get(), &uavDesc, directBlitUAV.put()))) {
+						if (!directBlitLogged) {
+							REX::INFO("[FSR4] Blit writes directly into kFrameBuffer UAV ({}x{}, format {}); skipped intermediate target and CopyResource",
+								fbDesc.Width, fbDesc.Height, static_cast<int>(fbDesc.Format));
+							directBlitLogged = true;
+						}
+					}
+				}
+			}
+		}
+		targetUAV = directBlitUAV.get();
+	}
+	if (!targetUAV) {
+		if (!EnsureSceneBlitTarget())
+			return;
+		targetUAV = sceneBlitTarget->uav.get();
+		needsCopyBack = true;
+		if (!directBlitLogged && !settings.measureUITiles) {
+			REX::INFO("[FSR4] Blit uses sceneBlitTarget + CopyResource ({})",
+				!directBlitAllowed ? "older FO4Isotope without direct-UAV support" : "kFrameBuffer has no UAV");
+			directBlitLogged = true;
+		}
+	}
+
 	// This frame's corner of the scene lane, with the same constants the display GPU's Composite gets.
 	if (sceneBlitConstantsWidth != a_width || sceneBlitConstantsHeight != a_height) {
 		const auto constants = SecondaryUpscale::MakeBlitConstants(a_width, a_height,
@@ -1271,7 +1347,7 @@ void Upscaling::FillFrameBufferFromScene(ID3D11DeviceContext* a_context, ID3D11R
 
 	ID3D11ShaderResourceView* views[1] = { HUDLessBufferShared[fi]->srv.get() };
 	a_context->CSSetShaderResources(0, 1, views);
-	ID3D11UnorderedAccessView* uavs[1] = { sceneBlitTarget->uav.get() };
+	ID3D11UnorderedAccessView* uavs[1] = { targetUAV };
 	a_context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
 	a_context->CSSetShader(sceneBlitCS, nullptr, 0);
 	a_context->Dispatch((dx12SwapChain->swapChainDesc.Width + 7) / 8, (dx12SwapChain->swapChainDesc.Height + 7) / 8, 1);
@@ -1284,7 +1360,340 @@ void Upscaling::FillFrameBufferFromScene(ID3D11DeviceContext* a_context, ID3D11R
 	a_context->CSSetConstantBuffers(0, 1, nullBuffers);
 	a_context->CSSetShader(nullptr, nullptr, 0);
 
-	a_context->CopyResource(a_frameBuffer, sceneBlitTarget->resource.get());
+	if (needsCopyBack)
+		a_context->CopyResource(a_frameBuffer, sceneBlitTarget->resource.get());
+}
+
+bool Upscaling::CreateUITilePackResources(DXGI_FORMAT a_sceneFormat)
+{
+	extern bool enbLoaded;
+	auto dx12SwapChain = DX12SwapChain::GetSingleton();
+	auto bridge = CrossAdapterBridge::GetSingleton();
+	auto secondaryUpscale = SecondaryUpscale::GetSingleton();
+	if (enbLoaded || !dx12SwapChain->swapChainBufferProxy || !bridge->IsActive() || !secondaryUpscale->Ready()) {
+		REX::WARN("[UI-TILES] bSendUITilesOnly = 1 requires second-GPU FSR 4.1 mode without ENB; sending full finished frames");
+		return false;
+	}
+
+	const UINT dispW = dx12SwapChain->swapChainDesc.Width;
+	const UINT dispH = dx12SwapChain->swapChainDesc.Height;
+	const DXGI_FORMAT atlasFormat = dx12SwapChain->swapChainDesc.Format;
+	if (!dispW || !dispH)
+		return false;
+
+	uiTilesX = (dispW + 31u) / 32u;
+	uiTilesY = (dispH + 31u) / 32u;
+	const UINT totalTiles = uiTilesX * uiTilesY;
+	uiTileBudget = std::clamp((totalTiles * static_cast<UINT>(settings.uiTileBudgetPercent) + 99u) / 100u, 64u, totalTiles);
+	const UINT atlasRows = (uiTileBudget + 127u) / 128u;
+	const UINT atlasWidth = 4096u;
+	const UINT atlasHeight = atlasRows * 32u;
+	uiTilesIsotopeMapped = (a_sceneFormat == DXGI_FORMAT_R16G16B16A16_FLOAT && atlasFormat == DXGI_FORMAT_R10G10B10A2_UNORM);
+
+	const std::string displayW = std::to_string(dispW);
+	const std::string displayH = std::to_string(dispH);
+	const char* quantize = atlasFormat == DXGI_FORMAT_R10G10B10A2_UNORM   ? "1023" :
+	                       atlasFormat == DXGI_FORMAT_R16G16B16A16_FLOAT ? "0" :
+	                                                                       "255";
+	const D3D_SHADER_MACRO defines[] = { { "DISPLAY_WIDTH", displayW.c_str() }, { "DISPLAY_HEIGHT", displayH.c_str() },
+		{ "BACKGROUND_QUANTIZE_INT", quantize }, { nullptr, nullptr } };
+	packUITilesCS = static_cast<ID3D11ComputeShader*>(
+		CompileShader(MGPU_SHADER(L"SecondaryUpscaleCS.hlsl"), "cs_5_0", "PackUITiles", defines));
+	if (!packUITilesCS) {
+		REX::WARN("[UI-TILES] PackUITiles shader failed to compile; sending full finished frames");
+		return false;
+	}
+
+	winrt::com_ptr<ID3D11Device> device;
+	reinterpret_cast<ID3D11DeviceContext*>(RE::BSGraphics::GetRendererData()->context)->GetDevice(device.put());
+	if (!device)
+		return false;
+
+	D3D11_BUFFER_DESC cbDesc{};
+	cbDesc.ByteWidth = sizeof(SecondaryUpscale::TilePackConstants);
+	cbDesc.Usage = D3D11_USAGE_DEFAULT;
+	cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+	SecondaryUpscale::TilePackConstants initPack{};
+	initPack.budget = uiTileBudget;
+	initPack.flags = uiTilesIsotopeMapped ? 1u : 0u;
+	initPack.tolerance = uiTilesIsotopeMapped                      ? (1.5f / 1023.0f) :
+	                     atlasFormat == DXGI_FORMAT_R10G10B10A2_UNORM ? (0.5f / 1023.0f) :
+	                     atlasFormat == DXGI_FORMAT_R16G16B16A16_FLOAT ? 1.0e-4f :
+	                                                                     (0.5f / 255.0f);
+	D3D11_SUBRESOURCE_DATA initData{ &initPack, 0, 0 };
+	if (FAILED(device->CreateBuffer(&cbDesc, &initData, uiTilePackConstants.put())))
+		return false;
+
+	cbDesc.ByteWidth = sizeof(IsotopePresentationMapping);
+	if (FAILED(device->CreateBuffer(&cbDesc, nullptr, uiTileIsotopeConstants.put())))
+		return false;
+
+	D3D11_BUFFER_DESC counterDesc{};
+	counterDesc.ByteWidth = 16;
+	counterDesc.Usage = D3D11_USAGE_DEFAULT;
+	counterDesc.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+	counterDesc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+	if (FAILED(device->CreateBuffer(&counterDesc, nullptr, uiTileCounter.put())))
+		return false;
+
+	D3D11_UNORDERED_ACCESS_VIEW_DESC counterUavDesc{};
+	counterUavDesc.Format = DXGI_FORMAT_R32_TYPELESS;
+	counterUavDesc.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+	counterUavDesc.Buffer.NumElements = 4;
+	counterUavDesc.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
+	if (FAILED(device->CreateUnorderedAccessView(uiTileCounter.get(), &counterUavDesc, uiTileCounterUAV.put())))
+		return false;
+
+	D3D11_BUFFER_DESC stagingDesc{};
+	stagingDesc.ByteWidth = 16;
+	stagingDesc.Usage = D3D11_USAGE_STAGING;
+	stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+	for (auto& rb : uiTileReadback) {
+		if (FAILED(device->CreateBuffer(&stagingDesc, nullptr, rb.put())))
+			return false;
+	}
+
+	const UINT slots = dx12SwapChain->frameSlots;
+	std::array<ID3D12Resource*, CrossAdapterBridge::kSlots> mapSources{};
+	std::array<ID3D12Resource*, CrossAdapterBridge::kSlots> atlasSources{};
+
+	for (UINT i = 0; i < slots; ++i) {
+		D3D11_TEXTURE2D_DESC mapDesc{};
+		mapDesc.Width = uiTilesX;
+		mapDesc.Height = uiTilesY;
+		mapDesc.MipLevels = 1;
+		mapDesc.ArraySize = 1;
+		mapDesc.Format = DXGI_FORMAT_R16_UINT;
+		mapDesc.SampleDesc.Count = 1;
+		mapDesc.Usage = D3D11_USAGE_DEFAULT;
+		mapDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+		mapDesc.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+		uiTileMapShared[i] = new Texture2D(mapDesc);
+		D3D11_UNORDERED_ACCESS_VIEW_DESC mapUav{};
+		mapUav.Format = mapDesc.Format;
+		mapUav.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+		uiTileMapShared[i]->CreateUAV(mapUav);
+
+		winrt::com_ptr<IDXGIResource1> dxgiRes;
+		HANDLE handle = nullptr;
+		if (FAILED(uiTileMapShared[i]->resource->QueryInterface(IID_PPV_ARGS(dxgiRes.put()))) ||
+			FAILED(dxgiRes->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nullptr, &handle))) {
+			REX::WARN("[UI-TILES] could not share R16_UINT tile map; sending full finished frames");
+			return false;
+		}
+		const HRESULT hrOpen = dx12SwapChain->GetInteropDevice()->OpenSharedHandle(handle, IID_PPV_ARGS(uiTileMapShared12[i].put()));
+		CloseHandle(handle);
+		if (FAILED(hrOpen)) {
+			REX::WARN("[UI-TILES] interop device failed to open tile map (hr={:#010x}); sending full finished frames",
+				static_cast<std::uint32_t>(hrOpen));
+			return false;
+		}
+		mapSources[i] = uiTileMapShared12[i].get();
+
+		D3D11_TEXTURE2D_DESC atlasDesc{};
+		atlasDesc.Width = atlasWidth;
+		atlasDesc.Height = atlasHeight;
+		atlasDesc.MipLevels = 1;
+		atlasDesc.ArraySize = 1;
+		atlasDesc.Format = atlasFormat;
+		atlasDesc.SampleDesc.Count = 1;
+		atlasDesc.Usage = D3D11_USAGE_DEFAULT;
+		atlasDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+		atlasDesc.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+		uiTileAtlasShared[i] = new Texture2D(atlasDesc);
+		D3D11_UNORDERED_ACCESS_VIEW_DESC atlasUav{};
+		atlasUav.Format = atlasDesc.Format;
+		atlasUav.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+		uiTileAtlasShared[i]->CreateUAV(atlasUav);
+
+		dxgiRes = nullptr;
+		handle = nullptr;
+		if (FAILED(uiTileAtlasShared[i]->resource->QueryInterface(IID_PPV_ARGS(dxgiRes.put()))) ||
+			FAILED(dxgiRes->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nullptr, &handle))) {
+			REX::WARN("[UI-TILES] could not share tile atlas; sending full finished frames");
+			return false;
+		}
+		const HRESULT hrAtlas = dx12SwapChain->GetInteropDevice()->OpenSharedHandle(handle, IID_PPV_ARGS(uiTileAtlasShared12[i].put()));
+		CloseHandle(handle);
+		if (FAILED(hrAtlas)) {
+			REX::WARN("[UI-TILES] interop device failed to open tile atlas (hr={:#010x}); sending full finished frames",
+				static_cast<std::uint32_t>(hrAtlas));
+			return false;
+		}
+		atlasSources[i] = uiTileAtlasShared12[i].get();
+	}
+
+	uiTileMapLane = bridge->AddLane("UI tile map", mapSources, true, CrossAdapterBridge::LaneTiming::kPresent, false);
+	uiTileAtlasLane = bridge->AddLane("UI tile atlas", atlasSources, true, CrossAdapterBridge::LaneTiming::kPresent, false);
+	if (uiTileMapLane < 0 || uiTileAtlasLane < 0 || !secondaryUpscale->BindUITileLanes(uiTileMapLane, uiTileAtlasLane)) {
+		REX::WARN("[UI-TILES] could not register or bind UI tile lanes; sending full finished frames");
+		return false;
+	}
+
+	QueryPerformanceCounter(&uiTileStatLastLog);
+	uiTilesActive = true;
+	REX::INFO("[UI-TILES] bSendUITilesOnly active: {}x{} grid ({} tiles of 32x32), budget {} tiles ({}% -> {}x{} atlas, {:.1f} MB vs {:.1f} MB full frame){}",
+		uiTilesX, uiTilesY, totalTiles, uiTileBudget, settings.uiTileBudgetPercent, atlasWidth, atlasHeight,
+		static_cast<double>(atlasWidth) * atlasHeight * (atlasFormat == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8.0 : 4.0) / (1024.0 * 1024.0),
+		static_cast<double>(dispW) * dispH * (atlasFormat == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8.0 : 4.0) / (1024.0 * 1024.0),
+		uiTilesIsotopeMapped ? ", FO4Isotope FP16->PQ" : "");
+	return true;
+}
+
+void Upscaling::CollectUITileReadbacks(ID3D11DeviceContext* a_context)
+{
+	while (uiTileCollected < uiTileSubmitted) {
+		ID3D11Buffer* rb = uiTileReadback[uiTileCollected % kUiTileReadbackRing].get();
+		D3D11_MAPPED_SUBRESOURCE mapped{};
+		if (a_context->Map(rb, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped) != S_OK)
+			return;
+		uint32_t counts[2]{};
+		std::memcpy(counts, mapped.pData, sizeof(counts));
+		a_context->Unmap(rb, 0);
+		++uiTileCollected;
+
+		const UINT dirty = counts[0];
+		const UINT overflow = counts[1];
+		uiTileStatDirtySum += dirty;
+		uiTileStatDirtyMax = (std::max)(uiTileStatDirtyMax, dirty);
+		++uiTileStatMeasured;
+		if (overflow > 0)
+			++uiTileStatOverflows;
+
+		const UINT highThreshold = (uiTileBudget * 3u) / 4u;
+		const UINT lowThreshold = uiTileBudget / 2u;
+		if (overflow > 0 || dirty > highThreshold) {
+			if (!uiTilesFallback) {
+				uiTilesFallback = true;
+				uiTileFallbackFrames = 0;
+				++uiTileStatFallbacks;
+			}
+		} else if (uiTilesFallback && dirty < lowThreshold) {
+			uiTilesFallback = false;
+			uiTileFallbackFrames = 0;
+		}
+	}
+}
+
+void Upscaling::DispatchPackUITiles(ID3D11DeviceContext* a_context, UINT a_slot, ID3D11ShaderResourceView* a_finishedSRV,
+	const void* a_isotopeMapping, bool a_hasIsotopeMapping)
+{
+	auto dx12SwapChain = DX12SwapChain::GetSingleton();
+	a_context->OMSetRenderTargets(0, nullptr, nullptr);
+
+	const UINT zero[4] = {};
+	a_context->ClearUnorderedAccessViewUint(uiTileCounterUAV.get(), zero);
+
+	LatchLaneExtent();
+	if (sceneBlitConstantsWidth != extentWidth || sceneBlitConstantsHeight != extentHeight) {
+		const auto constants = SecondaryUpscale::MakeBlitConstants(extentWidth, extentHeight,
+			dx12SwapChain->swapChainDesc.Width, dx12SwapChain->swapChainDesc.Height);
+		a_context->UpdateSubresource(sceneBlitConstants.get(), 0, nullptr, &constants, 0, 0);
+		sceneBlitConstantsWidth = extentWidth;
+		sceneBlitConstantsHeight = extentHeight;
+	}
+
+	if (uiTilesIsotopeMapped) {
+		IsotopePresentationMapping mapping{};
+		if (a_hasIsotopeMapping && a_isotopeMapping) {
+			std::memcpy(&mapping, a_isotopeMapping, sizeof(mapping));
+		} else {
+			mapping.width = dx12SwapChain->swapChainDesc.Width;
+			mapping.height = dx12SwapChain->swapChainDesc.Height;
+			mapping.mode = 3;
+			mapping.uiPaperWhiteNits = 250.0f;
+			mapping.sceneReferenceWhiteNits = 203.0f;
+			mapping.displayPeakNits = 1000.0f;
+			mapping.sharedUiEncoded = 0;
+			mapping.assumedContent = 1;
+			mapping.armorPeakUiRelative = 0.0f;
+		}
+		a_context->UpdateSubresource(uiTileIsotopeConstants.get(), 0, nullptr, &mapping, 0, 0);
+	}
+
+	ID3D11Buffer* cbs[4] = { sceneBlitConstants.get(), uiTileIsotopeConstants.get(), nullptr, uiTilePackConstants.get() };
+	a_context->CSSetConstantBuffers(0, 4, cbs);
+	ID3D11ShaderResourceView* srvs[2] = { HUDLessBufferShared[a_slot]->srv.get(), a_finishedSRV };
+	a_context->CSSetShaderResources(0, 2, srvs);
+	ID3D11UnorderedAccessView* uavs[4] = { uiTileAtlasShared[a_slot]->uav.get(), nullptr, uiTileMapShared[a_slot]->uav.get(),
+		uiTileCounterUAV.get() };
+	a_context->CSSetUnorderedAccessViews(0, 4, uavs, nullptr);
+	a_context->CSSetShader(packUITilesCS, nullptr, 0);
+	a_context->Dispatch(uiTilesX, uiTilesY, 1);
+
+	ID3D11ShaderResourceView* nullSrvs[2] = {};
+	a_context->CSSetShaderResources(0, 2, nullSrvs);
+	ID3D11UnorderedAccessView* nullUavs[4] = {};
+	a_context->CSSetUnorderedAccessViews(0, 4, nullUavs, nullptr);
+	ID3D11Buffer* nullCbs[4] = {};
+	a_context->CSSetConstantBuffers(0, 4, nullCbs);
+	a_context->CSSetShader(nullptr, nullptr, 0);
+
+	if (uiTileSubmitted - uiTileCollected < kUiTileReadbackRing) {
+		a_context->CopyResource(uiTileReadback[uiTileSubmitted % kUiTileReadbackRing].get(), uiTileCounter.get());
+		++uiTileSubmitted;
+	}
+}
+
+bool Upscaling::PrepareUITilesFrame(ID3D11DeviceContext* a_context, UINT a_slot, bool a_frameUpscaled,
+	ID3D11ShaderResourceView* a_finishedSRV, const void* a_isotopeMapping, bool a_hasIsotopeMapping)
+{
+	auto secondaryUpscale = SecondaryUpscale::GetSingleton();
+	if (!uiTilesActive || !secondaryUpscale->Ready() || !secondaryUpscale->UITilesBound())
+		return false;
+
+	CollectUITileReadbacks(a_context);
+
+	const bool eligible = a_frameUpscaled && a_finishedSRV != nullptr && HUDLessBufferShared[a_slot] != nullptr &&
+	                      HUDLessBufferShared[a_slot]->srv != nullptr;
+	if (!eligible) {
+		++uiTileStatFullFrames;
+		LogUITileStats();
+		return false;
+	}
+
+	if (uiTilesFallback) {
+		// While in full-frame fallback, probe once every 15 upscaled frames without risking dropped UI.
+		if ((uiTileFallbackFrames++ % 15u) == 0u)
+			DispatchPackUITiles(a_context, a_slot, a_finishedSRV, a_isotopeMapping, a_hasIsotopeMapping);
+		++uiTileStatFullFrames;
+		LogUITileStats();
+		return false;
+	}
+
+	DispatchPackUITiles(a_context, a_slot, a_finishedSRV, a_isotopeMapping, a_hasIsotopeMapping);
+	++uiTileStatTileFrames;
+	LogUITileStats();
+	return true;
+}
+
+void Upscaling::LogUITileStats()
+{
+	static const LONGLONG tenSeconds = [] {
+		LARGE_INTEGER f{};
+		QueryPerformanceFrequency(&f);
+		return 10 * f.QuadPart;
+	}();
+	LARGE_INTEGER now{};
+	QueryPerformanceCounter(&now);
+	if (now.QuadPart - uiTileStatLastLog.QuadPart < tenSeconds)
+		return;
+	uiTileStatLastLog = now;
+	if (!uiTileStatTileFrames && !uiTileStatFullFrames)
+		return;
+
+	const double avgDirty = uiTileStatMeasured ? static_cast<double>(uiTileStatDirtySum) / static_cast<double>(uiTileStatMeasured) : 0.0;
+	const UINT totalTiles = uiTilesX * uiTilesY;
+	REX::INFO("[UI-TILES] {} tile frames, {} full frames | dirty 32x32 tiles avg {:.0f} max {} of {} (budget {}) | fallbacks {} | overflows {}",
+		uiTileStatTileFrames, uiTileStatFullFrames, avgDirty, uiTileStatDirtyMax, totalTiles, uiTileBudget,
+		uiTileStatFallbacks, uiTileStatOverflows);
+	uiTileStatTileFrames = 0;
+	uiTileStatFullFrames = 0;
+	uiTileStatFallbacks = 0;
+	uiTileStatOverflows = 0;
+	uiTileStatDirtySum = 0;
+	uiTileStatDirtyMax = 0;
+	uiTileStatMeasured = 0;
 }
 
 void Upscaling::GenerateUIBuffer()

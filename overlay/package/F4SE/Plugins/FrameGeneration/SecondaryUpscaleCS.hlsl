@@ -47,7 +47,14 @@ cbuffer ColorGrade : register(b2)
 	uint GradeFlags;        // bit 0: write graded upscaled to HudlessOutput (Composite)
 	                        // bit 1: BT.2020 luma weights (HDR10 PQ)
 	                        // bit 2: linear HDR (scRGB FP16: scale-invariant sat, no upper clamp)
-	uint GradeReserved;
+	float GradeUiMaxPq;     // CompositeMapped: precomputed PQ ceiling for UI paper/reference white
+};
+cbuffer TilePack : register(b3)
+{
+	uint TileBudget;        // max 32x32 tiles that fit in TileAtlas
+	uint TilePackFlags;     // bit 0: FO4Isotope FP16 scene -> PQ finished mapping
+	float TileTolerance;    // per-channel diff threshold for marking a 32x32 tile dirty
+	uint TilePackReserved;
 };
 static const uint2 DisplaySize = uint2(DISPLAY_WIDTH, DISPLAY_HEIGHT);
 
@@ -73,8 +80,12 @@ float3 ApplyColorGrade(float3 a_color)
 Texture2D<float4> Scene : register(t0);     // the render-resolution scene (the lane both GPUs have)
 Texture2D<float4> Final : register(t1);     // Composite: the finished frame from the render GPU
 Texture2D<float4> Upscaled : register(t2);  // Composite: the FSR 4.1 output
+Texture2D<uint> TileMap : register(t3);     // CompositeTiles: 32x32 tile index (0xFFFF=clean, 0xFFFE=overflow)
+Texture2D<float4> TileAtlas : register(t4); // CompositeTiles: packed 32x32 dirty tiles (128 tiles per row)
 RWTexture2D<float4> Output : register(u0);
 RWTexture2D<float4> HudlessOutput : register(u1);  // CompositeMapped: PQ-mapped FSR 4.1 output for FFX FG
+RWTexture2D<uint> TileMapOut : register(u2);       // PackUITiles: per-32x32-tile atlas slot
+RWByteAddressBuffer TileCounterOut : register(u3); // PackUITiles: [0]=dirty tiles, [4]=overflow tiles
 
 // Bilinear from render to display resolution with plain loads and precise arithmetic (no fused
 // or reordered operations), so both GPUs get the same background from the same scene. Pixel
@@ -113,6 +124,7 @@ float4 SceneBilinear(uint2 a_pixel)
 groupshared float3 s_tileBg[8][8];
 groupshared float3 s_tileFinal[8][8];
 groupshared uint s_tileHasUi[8][8];
+groupshared uint s_anyUi;
 
 float EstimateUiTransmission(uint2 a_gtid, float3 a_bg, float3 a_final, float a_alphaDir)
 {
@@ -167,6 +179,12 @@ float EstimateUiTransmission(uint2 a_gtid, float3 a_bg, float3 a_final, float a_
 	const bool inBounds = all(a_id.xy < DisplaySize);
 	const uint2 px = min(a_id.xy, DisplaySize - 1u);
 
+#if BACKGROUND_QUANTIZE_INT > 0
+	if (a_gtid.x == 0u && a_gtid.y == 0u)
+		s_anyUi = 0u;
+	GroupMemoryBarrierWithGroupSync();
+#endif
+
 	float3 background = SceneBilinear(px).rgb;
 	float3 final = Final.Load(int3(px, 0)).rgb;
 	float3 upscaled = Upscaled.Load(int3(px, 0)).rgb;
@@ -186,13 +204,23 @@ float EstimateUiTransmission(uint2 a_gtid, float3 a_bg, float3 a_final, float a_
 	float3 coverage = change / room;
 	float alpha = saturate(max(coverage.r, max(coverage.g, coverage.b)));
 
+	const uint hasUi = alpha > 0.0f ? 1u : 0u;
+	if (hasUi != 0u)
+		InterlockedOr(s_anyUi, 1u);
 	s_tileBg[a_gtid.y][a_gtid.x] = background;
 	s_tileFinal[a_gtid.y][a_gtid.x] = final;
-	s_tileHasUi[a_gtid.y][a_gtid.x] = alpha > 0.0f ? 1u : 0u;
+	s_tileHasUi[a_gtid.y][a_gtid.x] = hasUi;
 	GroupMemoryBarrierWithGroupSync();
 
 	if (!inBounds)
 		return;
+	if (s_anyUi == 0u) {
+		const float3 gradedUp = ApplyColorGrade(upscaled);
+		Output[a_id.xy] = float4(gradedUp, 1.0);
+		if ((GradeFlags & 1u) != 0u)
+			HudlessOutput[a_id.xy] = float4(gradedUp, 1.0);
+		return;
+	}
 	const float transmission = EstimateUiTransmission(a_gtid.xy, background, final, alpha);
 	const float3 composited = saturate(final + (upscaled - background) * transmission);
 	Output[a_id.xy] = float4(ApplyColorGrade(composited), 1.0);
@@ -334,6 +362,10 @@ float3 ApplyIsotopePresentation(float3 a_light, uint a_sourceDomain)
 	const bool inBounds = all(a_id.xy < DisplaySize);
 	const uint2 px = min(a_id.xy, DisplaySize - 1u);
 
+	if (a_gtid.x == 0u && a_gtid.y == 0u)
+		s_anyUi = 0u;
+	GroupMemoryBarrierWithGroupSync();
+
 	// Blit on the render GPU wrote SceneBilinear into an FP16 texture (kFrameBuffer) at PostDisplay
 	// while it was still linearBt2020UiRelative. FO4Isotope's SharedUiSeed then encoded kFrameBuffer
 	// in-place to FP16 signed sRGB BT.709 before the HUD drew, and PresentPixels decoded it back to
@@ -354,14 +386,8 @@ float3 ApplyIsotopePresentation(float3 a_light, uint a_sourceDomain)
 	float3 final = Final.Load(int3(px, 0)).rgb;
 
 	// In HDR10 PQ, UI paper white lives at ~IsoMenuWhite nits (e.g. 0.597 PQ for 250 nits), not
-	// 1.0 (10,000 nits). Use directional room bounded by the actual UI ceiling, then refine with
-	// local gradient transmission across the 8x8 tile so opaque Pip-Boy/HUD elements do not let
-	// sharp scene outlines shine through.
-	float uiMaxPq = 1.0f;
-	if (IsoFrameMode == 3u)
-		uiMaxPq = IsoEncodeAbsoluteLight(IsoMenuWhite.xxx).x;
-	else if (IsoFrameMode == 1u || IsoFrameMode == 2u)
-		uiMaxPq = IsoEncodeAbsoluteLight(IsoReferenceWhite.xxx).x;
+	// 1.0 (10,000 nits). GradeUiMaxPq is precomputed once per frame on the CPU.
+	const float uiMaxPq = GradeUiMaxPq;
 
 	float3 delta = final - background;
 	// Allow 1.5 codes of cross-vendor (NVIDIA vs AMD) pow() rounding tolerance so UI-free pixels
@@ -371,13 +397,229 @@ float3 ApplyIsotopePresentation(float3 a_light, uint a_sourceDomain)
 	float3 coverage = change / room;
 	float alpha = saturate(max(coverage.r, max(coverage.g, coverage.b)));
 
+	const uint hasUi = alpha > 0.0f ? 1u : 0u;
+	if (hasUi != 0u)
+		InterlockedOr(s_anyUi, 1u);
 	s_tileBg[a_gtid.y][a_gtid.x] = background;
 	s_tileFinal[a_gtid.y][a_gtid.x] = final;
-	s_tileHasUi[a_gtid.y][a_gtid.x] = alpha > 0.0f ? 1u : 0u;
+	s_tileHasUi[a_gtid.y][a_gtid.x] = hasUi;
 	GroupMemoryBarrierWithGroupSync();
 
 	if (!inBounds)
 		return;
+	if (s_anyUi == 0u) {
+		const float3 gradedUp = ApplyColorGrade(upscaled);
+		Output[a_id.xy] = float4(gradedUp, 1.0f);
+		HudlessOutput[a_id.xy] = float4(gradedUp, 1.0f);
+		return;
+	}
+	const float transmission = EstimateUiTransmission(a_gtid.xy, background, final, alpha);
+	const float3 composited = saturate(final + (upscaled - background) * transmission);
+	Output[a_id.xy] = float4(ApplyColorGrade(composited), 1.0f);
+	HudlessOutput[a_id.xy] = float4(ApplyColorGrade(upscaled), 1.0f);
+}
+
+// ---------------------------------------------------------------------------
+// UI-tiles-only final-frame transfer (plans/UI-TILES.md part 2):
+//   PackUITiles           (render GPU, D3D11) compares Final against reconstructed SceneBilinear
+//                         background per 32x32 tile (works for both SDR/HDR10 and FO4Isotope FP16->PQ),
+//                         writes tile slot into TileMapOut and packs dirty 32x32 blocks into Output (atlas).
+//   CompositeTiles        (display GPU, D3D12) skips SceneBilinear, Final and EstimateUiTransmission
+//                         completely on clean tiles; composites dirty tiles from TileAtlas.
+//   CompositeMappedTiles  (display GPU, D3D12) same for FO4Isotope FP16 scene -> HDR10 PQ back buffer.
+// ---------------------------------------------------------------------------
+groupshared uint s_packDirty;
+groupshared uint s_packSlot;
+
+[numthreads(16, 16, 1)] void PackUITiles(uint3 a_gid : SV_GroupID, uint3 a_gtid : SV_GroupThreadID, uint a_gi : SV_GroupIndex)
+{
+	if (a_gi == 0u) {
+		s_packDirty = 0u;
+		s_packSlot = 0xFFFFu;
+	}
+	GroupMemoryBarrierWithGroupSync();
+
+	const uint2 tileOrigin = a_gid.xy * 32u;
+	const uint2 subOrigin = tileOrigin + a_gtid.xy * 2u;
+	const bool isotopePack = (TilePackFlags & 1u) != 0u;
+	float4 finPx[4];
+	bool localDirty = false;
+
+	[unroll] for (uint dy = 0u; dy < 2u; ++dy) {
+		[unroll] for (uint dx = 0u; dx < 2u; ++dx) {
+			const uint idx = dy * 2u + dx;
+			const uint2 p = subOrigin + uint2(dx, dy);
+			if (all(p < DisplaySize)) {
+				const float4 fin = Final.Load(int3(p, 0));
+				finPx[idx] = fin;
+				float3 bg;
+				if (isotopePack) {
+					const float3 bgRaw = f16tof32(f32tof16(SceneBilinear(p).rgb));
+					if (IsoSceneDomain == 3u && IsoSharedUiEncoded == 1u) {
+						const float3 bgSeeded = f16tof32(f32tof16(IsoEncodeSignedSrgb(IsoReducePrimaries(bgRaw))));
+						bg = round(saturate(ApplyIsotopePresentation(bgSeeded, 4u)) * 1023.0f) / 1023.0f;
+					} else {
+						bg = round(saturate(ApplyIsotopePresentation(bgRaw, IsoSceneDomain)) * 1023.0f) / 1023.0f;
+					}
+				} else {
+					bg = SceneBilinear(p).rgb;
+#if BACKGROUND_QUANTIZE_INT > 0
+					static const float kQuantize = float(BACKGROUND_QUANTIZE_INT);
+					bg = round(saturate(bg) * kQuantize) / kQuantize;
+#endif
+				}
+				if (any(abs(fin.rgb - bg) > TileTolerance))
+					localDirty = true;
+			} else {
+				finPx[idx] = 0.0f;
+			}
+		}
+	}
+
+	if (localDirty)
+		InterlockedOr(s_packDirty, 1u);
+	GroupMemoryBarrierWithGroupSync();
+
+	if (a_gi == 0u) {
+		if (s_packDirty != 0u) {
+			uint slot = 0u;
+			TileCounterOut.InterlockedAdd(0u, 1u, slot);
+			if (slot < TileBudget) {
+				s_packSlot = slot;
+				TileMapOut[a_gid.xy] = slot;
+			} else {
+				TileCounterOut.InterlockedAdd(4u, 1u);
+				s_packSlot = 0xFFFEu;
+				TileMapOut[a_gid.xy] = 0xFFFEu;
+			}
+		} else {
+			TileMapOut[a_gid.xy] = 0xFFFFu;
+		}
+	}
+	GroupMemoryBarrierWithGroupSync();
+
+	const uint slot = s_packSlot;
+	if (slot < TileBudget) {
+		const uint2 atlasOrigin = uint2((slot & 127u) * 32u, (slot >> 7u) * 32u) + a_gtid.xy * 2u;
+		[unroll] for (uint dy = 0u; dy < 2u; ++dy) {
+			[unroll] for (uint dx = 0u; dx < 2u; ++dx) {
+				Output[atlasOrigin + uint2(dx, dy)] = finPx[dy * 2u + dx];
+			}
+		}
+	}
+}
+
+[numthreads(8, 8, 1)] void CompositeTiles(uint3 a_id : SV_DispatchThreadID, uint3 a_gid : SV_GroupID, uint3 a_gtid : SV_GroupThreadID)
+{
+	const bool inBounds = all(a_id.xy < DisplaySize);
+	const uint2 px = min(a_id.xy, DisplaySize - 1u);
+	const uint tileSlot = TileMap.Load(int3(a_gid.xy >> 2u, 0));
+	const bool dirty = tileSlot < 0xFFFEu;
+
+	const float3 upscaled = Upscaled.Load(int3(px, 0)).rgb;
+
+#if BACKGROUND_QUANTIZE_INT > 0
+	float3 background = 0.0f;
+	float3 final = 0.0f;
+	float alpha = 0.0f;
+	if (dirty) {
+		static const float kQuantize = float(BACKGROUND_QUANTIZE_INT);
+		background = round(saturate(SceneBilinear(px).rgb) * kQuantize) / kQuantize;
+		const uint2 atlasPx = uint2((tileSlot & 127u) * 32u, (tileSlot >> 7u) * 32u) + (px & 31u);
+		final = TileAtlas.Load(int3(atlasPx, 0)).rgb;
+		float3 delta = final - background;
+		float3 change = abs(delta);
+		float3 room = delta >= 0.0f ? max(1.0f - background, 1.0f / kQuantize) : max(background, 1.0f / kQuantize);
+		float3 coverage = change / room;
+		alpha = saturate(max(coverage.r, max(coverage.g, coverage.b)));
+		s_tileBg[a_gtid.y][a_gtid.x] = background;
+		s_tileFinal[a_gtid.y][a_gtid.x] = final;
+		s_tileHasUi[a_gtid.y][a_gtid.x] = alpha > 0.0f ? 1u : 0u;
+	}
+	GroupMemoryBarrierWithGroupSync();
+
+	if (!inBounds)
+		return;
+	if (!dirty) {
+		const float3 gradedUp = ApplyColorGrade(upscaled);
+		Output[a_id.xy] = float4(gradedUp, 1.0);
+		if ((GradeFlags & 1u) != 0u)
+			HudlessOutput[a_id.xy] = float4(gradedUp, 1.0);
+		return;
+	}
+	const float transmission = EstimateUiTransmission(a_gtid.xy, background, final, alpha);
+	const float3 composited = saturate(final + (upscaled - background) * transmission);
+	Output[a_id.xy] = float4(ApplyColorGrade(composited), 1.0);
+	if ((GradeFlags & 1u) != 0u)
+		HudlessOutput[a_id.xy] = float4(ApplyColorGrade(upscaled), 1.0);
+#else
+	if (!inBounds)
+		return;
+	if (!dirty) {
+		const float3 gradedUp = ApplyColorGrade(upscaled);
+		Output[a_id.xy] = float4(gradedUp, 1.0);
+		if ((GradeFlags & 1u) != 0u)
+			HudlessOutput[a_id.xy] = float4(gradedUp, 1.0);
+		return;
+	}
+	float3 background = SceneBilinear(px).rgb;
+	const uint2 atlasPx = uint2((tileSlot & 127u) * 32u, (tileSlot >> 7u) * 32u) + (px & 31u);
+	float3 final = TileAtlas.Load(int3(atlasPx, 0)).rgb;
+	float3 change = abs(final - background);
+	float3 room = max(max(abs(background), abs(1.0 - background)), 1.0 / 1023.0);
+	float3 coverage = change / room;
+	float alpha = saturate(max(coverage.r, max(coverage.g, coverage.b)));
+	const float3 composited = final + (upscaled - background) * (1.0 - alpha);
+	Output[a_id.xy] = float4(ApplyColorGrade(composited), 1.0);
+	if ((GradeFlags & 1u) != 0u)
+		HudlessOutput[a_id.xy] = float4(ApplyColorGrade(upscaled), 1.0);
+#endif
+}
+
+[numthreads(8, 8, 1)] void CompositeMappedTiles(uint3 a_id : SV_DispatchThreadID, uint3 a_gid : SV_GroupID, uint3 a_gtid : SV_GroupThreadID)
+{
+	const bool inBounds = all(a_id.xy < DisplaySize);
+	const uint2 px = min(a_id.xy, DisplaySize - 1u);
+	const uint tileSlot = TileMap.Load(int3(a_gid.xy >> 2u, 0));
+	const bool dirty = tileSlot < 0xFFFEu;
+
+	const float3 upRaw = Upscaled.Load(int3(px, 0)).rgb;
+	const float3 upscaled = saturate(ApplyIsotopePresentation(upRaw, IsoSceneDomain));
+
+	float3 background = 0.0f;
+	float3 final = 0.0f;
+	float alpha = 0.0f;
+	if (dirty) {
+		const float3 bgRaw = f16tof32(f32tof16(SceneBilinear(px).rgb));
+		if (IsoSceneDomain == 3u && IsoSharedUiEncoded == 1u) {
+			const float3 bgSeeded = f16tof32(f32tof16(IsoEncodeSignedSrgb(IsoReducePrimaries(bgRaw))));
+			background = round(saturate(ApplyIsotopePresentation(bgSeeded, 4u)) * 1023.0f) / 1023.0f;
+		} else {
+			background = round(saturate(ApplyIsotopePresentation(bgRaw, IsoSceneDomain)) * 1023.0f) / 1023.0f;
+		}
+		const uint2 atlasPx = uint2((tileSlot & 127u) * 32u, (tileSlot >> 7u) * 32u) + (px & 31u);
+		final = TileAtlas.Load(int3(atlasPx, 0)).rgb;
+
+		const float3 delta = final - background;
+		const float3 change = max(abs(delta) - (1.5f / 1023.0f), 0.0f);
+		const float3 room = delta >= 0.0f ? max(GradeUiMaxPq - background, 1.0f / 1023.0f) : max(background, 1.0f / 1023.0f);
+		const float3 coverage = change / room;
+		alpha = saturate(max(coverage.r, max(coverage.g, coverage.b)));
+
+		s_tileBg[a_gtid.y][a_gtid.x] = background;
+		s_tileFinal[a_gtid.y][a_gtid.x] = final;
+		s_tileHasUi[a_gtid.y][a_gtid.x] = alpha > 0.0f ? 1u : 0u;
+	}
+	GroupMemoryBarrierWithGroupSync();
+
+	if (!inBounds)
+		return;
+	if (!dirty) {
+		const float3 gradedUp = ApplyColorGrade(upscaled);
+		Output[a_id.xy] = float4(gradedUp, 1.0f);
+		HudlessOutput[a_id.xy] = float4(gradedUp, 1.0f);
+		return;
+	}
 	const float transmission = EstimateUiTransmission(a_gtid.xy, background, final, alpha);
 	const float3 composited = saturate(final + (upscaled - background) * transmission);
 	Output[a_id.xy] = float4(ApplyColorGrade(composited), 1.0f);

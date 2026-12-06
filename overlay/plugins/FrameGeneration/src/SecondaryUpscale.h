@@ -129,6 +129,8 @@ public:
 	// Frames in flight this session (the bridge's slots).
 	[[nodiscard]] UINT Slots() const noexcept;
 	bool BindLanes(int a_sceneLane, int a_depthLane, int a_motionLane);
+	bool BindUITileLanes(int a_tileMapLane, int a_tileAtlasLane);
+	[[nodiscard]] bool UITilesBound() const noexcept { return uiTilesBound; }
 	void Fail(const char* a_reason);
 
 	// PostDisplay of a frame the render GPU drew for upscaling, after its scene lane was sent (game
@@ -146,8 +148,8 @@ public:
 	{
 		float vibrance = 0.0f;
 		float saturation = 0.0f;
-		UINT flags = 0;  // bit 0: write HudlessOutput, bit 1: BT.2020 luma, bit 2: linear HDR
-		UINT reserved = 0;
+		UINT flags = 0;       // bit 0: write HudlessOutput, bit 1: BT.2020 luma, bit 2: linear HDR
+		float uiMaxPq = 1.0f; // CompositeMapped: precomputed PQ ceiling for UI paper/reference white
 	};
 	static_assert(sizeof(ColorGradeConstants) == 16);
 
@@ -169,12 +171,23 @@ public:
 	};
 	static_assert(sizeof(PostProcessConstants) == 48);
 
+	// SecondaryUpscaleCS.hlsl's b3: UI-tile packing parameters (render GPU, PackUITiles).
+	struct TilePackConstants
+	{
+		UINT budget = 0;
+		UINT flags = 0;  // bit 0: FO4Isotope FP16 scene -> PQ finished mapping
+		float tolerance = 0.0f;
+		UINT reserved = 0;
+	};
+	static_assert(sizeof(TilePackConstants) == 16);
+
 	// On the frame's direct list: the composite (a_upscaled) or a copy of the finished frame into
 	// the back buffer (PRESENT before and after); converted to the swap chain's format if needed.
 	// When an HDR presentation proxy (e.g. FO4Isotope) renders FP16 into kFrameBuffer and converts
 	// to R10G10B10A2 PQ at Present, a_isotopeMapping carries its per-frame mapping constants.
 	void RecordPresent(ID3D12GraphicsCommandList* a_list, UINT a_slot, bool a_upscaled, ID3D12Resource* a_backBuffer,
-		const IsotopePresentationMapping* a_isotopeMapping = nullptr, const PostProcessSettings* a_postProcess = nullptr);
+		const IsotopePresentationMapping* a_isotopeMapping = nullptr, const PostProcessSettings* a_postProcess = nullptr,
+		bool a_useUITiles = false);
 	// The FSR 4.1 result of a_slot: the UI-free frame for frame generation.
 	[[nodiscard]] ID3D12Resource* Output(UINT a_slot) const noexcept;
 	// After the frame's list was executed.
@@ -193,7 +206,9 @@ private:
 	static constexpr UINT kMarkPresentBegin = 4;
 	static constexpr UINT kMarkPresentEnd = 5;
 	static constexpr UINT kMarks = 6;
-	static constexpr UINT kDescriptorsPerSlot = 5;  // t0 scene, t1 finished frame, t2 FSR output, u0 composite, u1 hudless output
+	static constexpr UINT kDescriptorsPerTable = 7;  // t0 scene, t1 finished, t2 upscaled, t3 tileMap, t4 tileAtlas, u0 composite, u1 hudless output
+	static constexpr UINT kCompositeTablesPerSlot = 2;  // 0: t2 = outputs[slot], 1: t2 = ppOutputs[slot]
+	static constexpr UINT kDescriptorsPerSlot = kCompositeTablesPerSlot * kDescriptorsPerTable;
 
 	static constexpr UINT kPpTablesPerSlot = 4;
 	static constexpr UINT kPpDescriptorsPerTable = 3;  // t0, t1, u0
@@ -228,10 +243,11 @@ private:
 	bool WritePostProcessDescriptors();
 	void RecordPostProcess(UINT a_slot, ID3D12Resource* a_depth, ID3D12Resource* a_output, bool a_runSlow, bool a_runFine);
 	[[nodiscard]] ColorGradeConstants MakeColorGradeConstants(const PostProcessSettings* a_postProcess,
-		bool a_writeHudless, bool a_bt2020, bool a_linearHdr) const noexcept;
+		bool a_writeHudless, bool a_bt2020, bool a_linearHdr, float a_uiMaxPq = 1.0f) const noexcept;
 	// a_format can be written from a shader (typed UAV store) on a_device.
 	static bool Storable(ID3D12Device* a_device, DXGI_FORMAT a_format);
 	bool WriteFinishedDescriptors();
+	bool WriteCompositeDescriptors();
 	// Copy's table per slot: t1 = a_finished[slot] (read as a_format), u0 = the composite.
 	bool WriteCopyDescriptors(const std::array<ID3D12Resource*, kSlots>& a_finished, DXGI_FORMAT a_format);
 	void RecordCopyThroughComposite(ID3D12GraphicsCommandList* a_list, UINT a_slot, ID3D12Resource* a_finished,
@@ -267,6 +283,9 @@ private:
 	int sceneLane = -1;
 	int depthLane = -1;
 	int motionLane = -1;
+	int tileMapLane = -1;
+	int tileAtlasLane = -1;
+	bool uiTilesBound = false;
 
 	winrt::com_ptr<ID3D12Device> device;
 	ID3D12CommandQueue* queue = nullptr;  // the FFX game queue, not owned
@@ -278,9 +297,11 @@ private:
 	                                                                    // (display format)
 
 	winrt::com_ptr<ID3D12RootSignature> rootSignature;
-	winrt::com_ptr<ID3D12PipelineState> pipeline;        // Composite (upscaling only)
-	winrt::com_ptr<ID3D12PipelineState> mappedPipeline;  // CompositeMapped (FP16 scene -> PQ HDR10 back buffer)
-	winrt::com_ptr<ID3D12PipelineState> copyPipeline;    // Copy: finished frame -> composite (non-matching swap chain or color grading)
+	winrt::com_ptr<ID3D12PipelineState> pipeline;             // Composite (upscaling only)
+	winrt::com_ptr<ID3D12PipelineState> mappedPipeline;       // CompositeMapped (FP16 scene -> PQ HDR10 back buffer)
+	winrt::com_ptr<ID3D12PipelineState> tilesPipeline;        // CompositeTiles (bSendUITilesOnly)
+	winrt::com_ptr<ID3D12PipelineState> mappedTilesPipeline;  // CompositeMappedTiles (FP16 scene + bSendUITilesOnly)
+	winrt::com_ptr<ID3D12PipelineState> copyPipeline;         // Copy: finished frame -> composite (non-matching swap chain or color grading)
 	winrt::com_ptr<ID3D12DescriptorHeap> descriptors;
 	UINT descriptorSize = 0;
 
@@ -292,7 +313,8 @@ private:
 	winrt::com_ptr<ID3D12PipelineState> ppFineSharp;
 	winrt::com_ptr<ID3D12DescriptorHeap> ppDescriptors;
 	winrt::com_ptr<ID3D12Resource> ppScratchA;  // sceneFormat, display size (SlowSharpH output)
-	winrt::com_ptr<ID3D12Resource> ppScratchB;  // sceneFormat, display size (SlowSharpV / FineSharp scratch)
+	std::array<winrt::com_ptr<ID3D12Resource>, kSlots> ppOutputs;  // sceneFormat, display size (SlowSharpV / FineSharp per-slot output; avoids 66 MB CopyResource)
+	std::array<bool, kSlots> slotPostProcessed{};                  // true when this slot's sharpened scene lives in ppOutputs[slot] instead of outputs[slot]
 
 	// The upscale's own list per slot, submitted ahead of the frame's list on the same queue.
 	std::array<winrt::com_ptr<ID3D12CommandAllocator>, kSlots> allocators;

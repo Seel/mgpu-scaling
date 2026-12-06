@@ -82,7 +82,7 @@
 					"id": "bFrameGenerationMode:FrameGeneration",
 					"text": "Enable Frame Generation",
 					"type": "switcher",
-					"help": "Toggle frame generation on or off. Takes effect immediately. (Default: On)",
+					"help": "Toggle frame generation on or off. Takes effect immediately. Single GPU (Frame Generation on Second GPU off): starting the game with this off runs the plain single-GPU mode, with no D3D12 proxy and only the upscaler, like a standalone upscaling mod; turning it on then needs a restart. (Default: On)",
 					"valueOptions": {
 						"sourceType": "ModSettingBool"
 					}
@@ -109,7 +109,7 @@
 					"id": "iFrameGenType:FrameGeneration",
 					"text": "Backend (restart)",
 					"type": "stepper",
-					"help": "FSR3 works on all GPUs. DLSS-G requires RTX 40+. XeSS-FG works on any modern GPU (best on Intel Arc). Ignored in 'Second GPU' mode, which always uses FSR3. Requires a game restart. (Default: AMD FSR3)",
+					"help": "FSR3 works on all GPUs. DLSS-G requires RTX 40+; on any other GPU (RTX 30 too) FSR3 is used and the log says why. While DLSS-G runs, upscaling uses FSR 3.1 instead of DLSS. XeSS-FG works on any modern GPU (best on Intel Arc). Ignored in 'Second GPU' mode, which always uses FSR3. Requires a game restart. (Default: AMD FSR3)",
 					"valueOptions": {
 						"sourceType": "ModSettingInt",
 						"options": [
@@ -178,6 +178,15 @@
 							"Newest offered",
 							"3.x only"
 						]
+					}
+				},
+				{
+					"id": "bFSRReduceCpuSpin:FrameGeneration",
+					"text": "FSR 2.4 Reduce CPU Spin",
+					"type": "switcher",
+					"help": "FSR SDK 2.4 only. Lets FFX swap-chain frame pacing sleep on fences (WaitForSingleObject + hybrid spin) instead of busy-spinning. Frees CPU headroom in CPU-bound areas with slightly looser pacing precision. Takes effect immediately. (Default: On)",
+					"valueOptions": {
+						"sourceType": "ModSettingBool"
 					}
 				},
 				{
@@ -294,7 +303,7 @@
 					"id": "bExtraFrameInFlight:FrameGeneration",
 					"text": "Extra Frame in Flight (restart)",
 					"type": "switcher",
-					"help": "Three frames in flight instead of two. With two, the game cannot start a frame until the one before the previous is through the whole chain (render GPU, PCIe copy, second GPU, frame generation, pacing) and on screen, so a slow chain lowers the frame rate even when the render GPU has time to spare. With three it waits one frame less often. Costs one frame of input latency. The log line \"render GPU: idle between frames\" shows whether the render GPU is waiting. Requires a game restart. (Default: Off)",
+					"help": "Three frames in flight instead of two. With two, the game cannot start a frame until the one before the previous is through the whole chain (render GPU, PCIe copy, second GPU, frame generation, pacing) and on screen, so a slow chain lowers the frame rate even when the render GPU has time to spare. With three it waits one frame less often. Costs one frame of input latency. The log line \"render GPU: idle between frames\" shows whether the render GPU is waiting. Requires a game restart. (Default: On)",
 					"valueOptions": {
 						"sourceType": "ModSettingBool"
 					}
@@ -319,6 +328,36 @@
 							"Automatic",
 							"Vulkan"
 						]
+					}
+				},
+				{
+					"id": "bSendUITilesOnly:FrameGeneration",
+					"text": "Send UI Tiles Only (restart)",
+					"type": "switcher",
+					"help": "In FSR 4.1 second-GPU mode, pack only the 32x32 tiles where UI was drawn instead of sending the full 4K finished frame across PCIe (~5 MB vs ~31.6 MB at 4K). Automatically falls back to the full frame in menus or when UI exceeds the tile budget. Requires a game restart. (Default: Off)",
+					"valueOptions": {
+						"sourceType": "ModSettingBool"
+					}
+				},
+				{
+					"id": "iUITileBudgetPercent:FrameGeneration",
+					"text": "UI Tile Budget % (restart)",
+					"type": "slider",
+					"help": "Maximum percentage of screen tiles reserved in the UI tile atlas when Send UI Tiles Only is enabled (5% to 50%). Higher values cover busier HUDs; frames that exceed the budget automatically send the full frame. Requires a game restart. (Default: 15%)",
+					"valueOptions": {
+						"min": 5,
+						"max": 50,
+						"step": 5,
+						"sourceType": "ModSettingInt"
+					}
+				},
+				{
+					"id": "bRenderGPUPresent:FrameGeneration",
+					"text": "Render GPU Frame Boundary Present (restart)",
+					"type": "switcher",
+					"help": "In borderless windowed mode, presents a hidden 16x16 D3D11 swap chain on the render GPU once per frame so its D3D11 driver (e.g. NVIDIA nvwgf2umx.dll) sees real frame boundaries and avoids post-load CPU stalls. Automatically skipped in exclusive fullscreen. (Default: On)",
+					"valueOptions": {
+						"sourceType": "ModSettingBool"
 					}
 				},
 				{
@@ -370,7 +409,7 @@
 					"id": "iUpscaleMethodPreference:Upscaling",
 					"text": "Upscale Method Preference",
 					"type": "stepper",
-					"help": "NVIDIA DLSS 4 is automatically used if available, otherwise AMD FSR 3.1 is used. FSR 4.1 (second GPU) renders here at the quality mode's resolution and upscales on the GPU that runs frame generation (Second GPU page); the game renders natively until that GPU is ready. Changing to or from it needs a game restart. While it is on, the quality mode can be changed in game; Native AA only if the game was started in Native AA. (Default: FSR 4.1 (second GPU))",
+					"help": "NVIDIA DLSS 4 is automatically used if available, otherwise AMD FSR 3.1 is used. DLSS runs on the game's GPU (NVIDIA RTX) and must be selected when the game starts: switching to it in game needs a restart. FSR 4.1 (second GPU) renders here at the quality mode's resolution and upscales on the GPU that runs frame generation (Second GPU page); the game renders natively until that GPU is ready. Changing to or from it needs a game restart. While it is on, the quality mode can be changed in game; Native AA only if the game was started in Native AA. (Default: FSR 4.1 (second GPU))",
 					"valueOptions": {
 						"sourceType": "ModSettingInt",
 						"options": [

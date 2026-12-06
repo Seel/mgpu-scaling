@@ -675,10 +675,14 @@ void Upscaling::UpdateRenderTargets(float a_currentWidthRatio, float a_currentHe
 
 	texDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
 
-	// Intermediate upscaling texture (stores DLSS/FSR output)
-	upscalingTexture = std::make_unique<Texture2D>(texDesc);
-	upscalingTexture->CreateSRV(srvDesc);
-	upscalingTexture->CreateUAV(uavDesc);
+	// Intermediate upscaling texture (stores DLSS/FSR output). Unused in kSecondaryGPU mode (FSR 4.1
+	// runs on the display GPU), so skip the 4K allocation (~33-66 MB VRAM on the render GPU) and
+	// create it lazily in Upscale() if the method is ever switched to local DLSS/FSR.
+	if (upscaleMethod != UpscaleMethod::kSecondaryGPU) {
+		upscalingTexture = std::make_unique<Texture2D>(texDesc);
+		upscalingTexture->CreateSRV(srvDesc);
+		upscalingTexture->CreateUAV(uavDesc);
+	}
 
 	// Do not need to replace render targets at native resolution
 	if (a_currentWidthRatio == 1.0f && a_currentHeightRatio == 1.0f)
@@ -1097,7 +1101,9 @@ Upscaling::UpscaleMethod Upscaling::GetUpscaleMethod(bool a_checkMenu)
 	if (!streamline->featureDLSS && currentUpscaleMethod == UpscaleMethod::kDLSS) {
 		static bool loggedDLSSFallback = false;
 		if (!loggedDLSSFallback) {
-			REX::INFO("[UPSCALE] DLSS preferred but not available, falling back to FSR");
+			REX::INFO("[UPSCALE] DLSS selected but not available this session, FSR 3.1 instead. DLSS needs "
+					  "iUpscaleMethodPreference = 2 when the game starts, the Streamline runtime and an NVIDIA RTX GPU; "
+					  "the [Streamline] and [SL] lines say which is missing");
 			loggedDLSSFallback = true;
 		}
 		currentUpscaleMethod = UpscaleMethod::kFSR;
@@ -1398,6 +1404,26 @@ void Upscaling::Upscale()
 
 	auto screenSize = float2(float(gameViewport->screenWidth), float(gameViewport->screenHeight));
 	auto renderSize = float2(screenSize.x * Util::GetGameDynamicWidthRatio(renderTargetManager), screenSize.y * Util::GetGameDynamicHeightRatio(renderTargetManager));
+
+	// Lazily allocate upscalingTexture if we started in kSecondaryGPU and switched to local DLSS/FSR.
+	if (!upscalingTexture) {
+		D3D11_TEXTURE2D_DESC texDesc{};
+		static_cast<ID3D11Texture2D*>(frameBufferResource.get())->GetDesc(&texDesc);
+		D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {
+			.Format = texDesc.Format,
+			.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D,
+			.Texture2D = { .MostDetailedMip = 0, .MipLevels = 1 }
+		};
+		D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc = {
+			.Format = texDesc.Format,
+			.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D,
+			.Texture2D = { .MipSlice = 0 }
+		};
+		texDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+		upscalingTexture = std::make_unique<Texture2D>(texDesc);
+		upscalingTexture->CreateSRV(srvDesc);
+		upscalingTexture->CreateUAV(uavDesc);
+	}
 
 	// Copy frame buffer to upscaling texture (input for DLSS/FSR)
 	context->CopyResource(upscalingTexture->resource.get(), frameBufferResource.get());

@@ -162,8 +162,11 @@ public:
 	static float VerticalFov();
 
 	[[nodiscard]] const char* RuntimeName() const;
+	// SDK 2.4 only: switches FFX swap chain pacing between spin-waiting (default) and OS fence waits / hybrid spin.
+	void ApplyFramePacingTuning(bool a_reduceCpuSpin);
 
 private:
+	bool cpuSpinReduced = false;
 	bool LoadRuntime(Runtime a_runtime);
 	bool CreateContexts(IDXGIFactory5* a_dxgiFactory, DXGI_SWAP_CHAIN_DESC1* a_desc, HWND a_window,
 		ID3D12CommandQueue* a_queue, IDXGISwapChain4** a_swapChain);

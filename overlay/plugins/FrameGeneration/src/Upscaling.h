@@ -43,11 +43,15 @@ public:
 		int fsrRuntime = 1;              ///< 0 FidelityFX SDK 1.1.4 (FSR 3.1.4), 1 FSR SDK 2.4 (newest provider offered)
 		int fsrSwapChainProvider = 0;    ///< SDK 2.4 only: 0 newest offered, 1 newest 3.x (A/B against 4.0.0 pacing)
 		int fsrFrameGenProvider = 0;     ///< SDK 2.4 only: 0 newest offered (4.x ML where available), 1 newest 3.x
-		bool extraFrameInFlight = false; ///< Second-GPU mode: 3 swap-chain buffers instead of 2 (FrameSlots.h); restart
+		bool fsrReduceCpuSpin = true;    ///< SDK 2.4 only: allow WaitForSingleObject + hybrid spin in FFX swap chain pacing (live)
+		bool renderGPUPresent = true;    ///< Borderless windowed: present a hidden 16x16 D3D11 swap chain on the render GPU every frame so its driver gets frame boundaries (plans/SLOW-SESSIONS.md H1.3)
+		bool extraFrameInFlight = true;  ///< Second-GPU mode: 3 swap-chain buffers instead of 2 (FrameSlots.h); restart
 		bool directGpuCopy = false;      ///< Second-GPU mode: the render GPU writes into the display GPU's VRAM (PeerCopy.h); restart
 		int directGpuCopyRoute = 0;      ///< bDirectGPUCopy's display-GPU side: 0 = D3D12 GPU upload heaps when offered (Win11 24H2+), else Vulkan; 1 = Vulkan; restart
 		bool displayThread = true;       ///< Hidden test switch (ini only, not in MCM): 0 = FFX's Present on the game thread, for A/B runs; restart
 		bool measureUITiles = false;     ///< Hidden measurement switch (ini only): 1 = run the D3D11 UI-tiles measurement pass every frame
+		bool sendUITilesOnly = false;    ///< Second-GPU FSR 4.1 mode: send only 32x32 tiles containing UI instead of the full 4K final frame; restart
+		int uiTileBudgetPercent = 15;    ///< Max % of screen tiles packed into the UI tile atlas before falling back to full frames (5..50); restart
 		PostProcessSettings postProcess; ///< [PostProcess]: secondary-GPU sharpening and final color grading (live)
 	};
 
@@ -78,6 +82,9 @@ public:
 	ExternalFrame externalFrame;
 	// The lanes carry the render-resolution scene, depth and motion vectors (fixed for the session).
 	bool secondaryUpscaleLanes = false;
+	int sceneLane = -1;
+	int depthLane = -1;
+	int motionLane = -1;
 	// Their size: the largest render size of the session (SecondaryUpscale::RenderWidth).
 	UINT laneWidth = 0;
 	UINT laneHeight = 0;
@@ -98,13 +105,59 @@ public:
 	// FO4Isotope's presentationProxyDomain at PostDisplay (0=unknown, 1=vanillaSdr, 2=linear709, 3=linear2020, 4=sRGB, 5=gamma22).
 	uint32_t frameSceneDomain[kMaxFrameSlots] = {};
 	// Render GPU: the full-size frame buffer is filled from the scene before the UI is drawn.
+	// Direct UAV write into kFrameBuffer skips the 4K intermediate texture and 66 MB CopyResource;
+	// sceneBlitTarget is created lazily only as a fallback (no UAV bind on kFrameBuffer) or for bMeasureUITiles.
 	Texture2D* sceneBlitTarget = nullptr;
+	DXGI_FORMAT sceneBlitFormat = DXGI_FORMAT_UNKNOWN;
 	ID3D11ComputeShader* sceneBlitCS = nullptr;
 	winrt::com_ptr<ID3D11Buffer> sceneBlitConstants;  // SecondaryUpscale::BlitConstants (b0), for the extent below
 	UINT sceneBlitConstantsWidth = 0;
 	UINT sceneBlitConstantsHeight = 0;
+	ID3D11Resource* directBlitFrameBuffer = nullptr;
+	winrt::com_ptr<ID3D11UnorderedAccessView> directBlitUAV;
+	bool directBlitLogged = false;
 	bool CreateSceneBlit(DXGI_FORMAT a_format);
+	bool EnsureSceneBlitTarget();
 	void FillFrameBufferFromScene(ID3D11DeviceContext* a_context, ID3D11Resource* a_frameBuffer, UINT a_width, UINT a_height);
+
+	// Render GPU: UI-tiles-only final-frame transfer (bSendUITilesOnly, plans/UI-TILES.md part 2).
+	bool uiTilesActive = false;
+	bool uiTilesIsotopeMapped = false;
+	bool uiTilesFallback = false;
+	UINT uiTilesX = 0;
+	UINT uiTilesY = 0;
+	UINT uiTileBudget = 0;
+	int uiTileMapLane = -1;
+	int uiTileAtlasLane = -1;
+	Texture2D* uiTileMapShared[kMaxFrameSlots]{};
+	Texture2D* uiTileAtlasShared[kMaxFrameSlots]{};
+	winrt::com_ptr<ID3D12Resource> uiTileMapShared12[kMaxFrameSlots];
+	winrt::com_ptr<ID3D12Resource> uiTileAtlasShared12[kMaxFrameSlots];
+	ID3D11ComputeShader* packUITilesCS = nullptr;
+	winrt::com_ptr<ID3D11Buffer> uiTilePackConstants;
+	winrt::com_ptr<ID3D11Buffer> uiTileIsotopeConstants;
+	winrt::com_ptr<ID3D11Buffer> uiTileCounter;
+	winrt::com_ptr<ID3D11UnorderedAccessView> uiTileCounterUAV;
+	static constexpr UINT kUiTileReadbackRing = 6;
+	winrt::com_ptr<ID3D11Buffer> uiTileReadback[kUiTileReadbackRing];
+	uint64_t uiTileSubmitted = 0;
+	uint64_t uiTileCollected = 0;
+	UINT uiTileFallbackFrames = 0;
+	UINT64 uiTileStatTileFrames = 0;
+	UINT64 uiTileStatFullFrames = 0;
+	UINT64 uiTileStatFallbacks = 0;
+	UINT64 uiTileStatOverflows = 0;
+	UINT64 uiTileStatDirtySum = 0;
+	UINT uiTileStatDirtyMax = 0;
+	UINT64 uiTileStatMeasured = 0;
+	LARGE_INTEGER uiTileStatLastLog{};
+	bool CreateUITilePackResources(DXGI_FORMAT a_sceneFormat);
+	bool PrepareUITilesFrame(ID3D11DeviceContext* a_context, UINT a_slot, bool a_frameUpscaled,
+		ID3D11ShaderResourceView* a_finishedSRV, const void* a_isotopeMapping, bool a_hasIsotopeMapping);
+	void DispatchPackUITiles(ID3D11DeviceContext* a_context, UINT a_slot, ID3D11ShaderResourceView* a_finishedSRV,
+		const void* a_isotopeMapping, bool a_hasIsotopeMapping);
+	void CollectUITileReadbacks(ID3D11DeviceContext* a_context);
+	void LogUITileStats();
 
 	bool highFPSPhysicsFixLoaded = false;
 

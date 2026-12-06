@@ -212,7 +212,8 @@ void DX12SwapChain::RunTransferWork(TransferThread::Work& a_work)
 				if (bridge->IsActive()) {
 					bridge->SetFrameExtent(a_work.packet.extentWidth, a_work.packet.extentHeight);
 					a_work.packet.transferred = SUCCEEDED(bridge->Transfer(
-						d3d12Fence.get(), a_work.packet.d3d11FenceValue, a_work.packet.slot, a_work.packet.presentQpc));
+						d3d12Fence.get(), a_work.packet.d3d11FenceValue, a_work.packet.slot, a_work.packet.presentQpc,
+						a_work.packet.skipLaneMask));
 					a_work.packet.bridgeFrame = bridge->SlotFrame(a_work.packet.slot);
 				}
 			}
@@ -302,6 +303,7 @@ void DX12SwapChain::StartDisplayThread()
 
 void DX12SwapChain::CreateSwapChain(IDXGIFactory5* a_dxgiFactory, DXGI_SWAP_CHAIN_DESC a_swapChainDesc)
 {
+	swapChainWindowed = (a_swapChainDesc.Windowed != FALSE);
 	swapChainDesc = {};
 	swapChainDesc.BufferCount = frameSlots;
 	swapChainDesc.Width = a_swapChainDesc.BufferDesc.Width;
@@ -452,6 +454,14 @@ void DX12SwapChain::CreateInterop()
 	if (enbLoaded) {
 		swapChainBufferProxyENB = new WrappedResource(texDesc11, d3d11Device.get(), interop);
 	} else {
+		// Allow direct compute-shader UAV writes into kFrameBuffer (e.g. FillFrameBufferFromScene)
+		// when the format supports typed UAV stores and FO4Isotope is not managing kFrameBuffer.
+		UINT formatSupport = 0;
+		if (GetModuleHandleA("FO4Isotope.dll") == nullptr &&
+			SUCCEEDED(d3d11Device->CheckFormatSupport(texDesc11.Format, &formatSupport)) &&
+			(formatSupport & D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW)) {
+			texDesc11.BindFlags |= D3D11_BIND_UNORDERED_ACCESS;
+		}
 		swapChainBufferProxy = new Texture2D(texDesc11);
 
 		// Create SRV for the proxy backbuffer — needed by GenerateUIBuffer compute shader
@@ -461,6 +471,7 @@ void DX12SwapChain::CreateInterop()
 		proxySrvDesc.Texture2D.MostDetailedMip = 0;
 		proxySrvDesc.Texture2D.MipLevels = 1;
 		swapChainBufferProxy->CreateSRV(proxySrvDesc);
+		texDesc11.BindFlags &= ~D3D11_BIND_UNORDERED_ACCESS;
 	}
 
 	for (UINT slot = 0; slot < frameSlots; ++slot)
@@ -487,6 +498,83 @@ void DX12SwapChain::CreateInterop()
 			frames[slot] = swapChainBufferWrapped[slot]->resource.get();
 		SecondaryUpscale::GetSingleton()->SetLocalFrames(frames);
 	}
+
+	if (Upscaling::GetSingleton()->settings.renderGPUPresent)
+		CreateRenderGPUPresentSwapChain();
+}
+
+void DX12SwapChain::CreateRenderGPUPresentSwapChain()
+{
+	if (renderPresentSwapChain || !d3d11Device)
+		return;
+	if (!swapChainWindowed) {
+		REX::INFO("[FG] bRenderGPUPresent: exclusive fullscreen detected; skipping hidden D3D11 frame-boundary swap chain "
+				  "(use borderless windowed to enable)");
+		return;
+	}
+
+	WNDCLASSEXW wc{};
+	wc.cbSize = sizeof(wc);
+	wc.lpfnWndProc = DefWindowProcW;
+	wc.hInstance = GetModuleHandleW(nullptr);
+	wc.lpszClassName = L"MGPUScalingRenderPresentWnd";
+	RegisterClassExW(&wc);
+
+	renderPresentHwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName, L"", WS_POPUP,
+		0, 0, 16, 16, nullptr, nullptr, wc.hInstance, nullptr);
+	if (!renderPresentHwnd) {
+		REX::WARN("[FG] bRenderGPUPresent: failed to create hidden window (err={})", GetLastError());
+		return;
+	}
+
+	winrt::com_ptr<IDXGIDevice> dxgiDevice;
+	winrt::com_ptr<IDXGIAdapter> adapter;
+	winrt::com_ptr<IDXGIFactory2> factory;
+	if (FAILED(d3d11Device->QueryInterface(IID_PPV_ARGS(dxgiDevice.put()))) ||
+		FAILED(dxgiDevice->GetAdapter(adapter.put())) ||
+		FAILED(adapter->GetParent(IID_PPV_ARGS(factory.put())))) {
+		REX::WARN("[FG] bRenderGPUPresent: could not obtain DXGI factory from render D3D11 device");
+		return;
+	}
+
+	renderPresentAllowTearing = false;
+	winrt::com_ptr<IDXGIFactory5> factory5;
+	if (SUCCEEDED(factory->QueryInterface(IID_PPV_ARGS(factory5.put())))) {
+		BOOL tearing = FALSE;
+		if (SUCCEEDED(factory5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tearing, sizeof(tearing))) && tearing)
+			renderPresentAllowTearing = true;
+	}
+
+	DXGI_SWAP_CHAIN_DESC1 desc{};
+	desc.Width = 16;
+	desc.Height = 16;
+	desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	desc.SampleDesc.Count = 1;
+	desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+	desc.BufferCount = 2;
+	desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+	desc.Flags = renderPresentAllowTearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u;
+
+	const char* effectName = "FLIP_DISCARD";
+	HRESULT hr = factory->CreateSwapChainForHwnd(d3d11Device.get(), renderPresentHwnd, &desc, nullptr, nullptr,
+		renderPresentSwapChain.put());
+	if (FAILED(hr)) {
+		renderPresentAllowTearing = false;
+		desc.BufferCount = 1;
+		desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+		desc.Flags = 0u;
+		effectName = "DISCARD";
+		hr = factory->CreateSwapChainForHwnd(d3d11Device.get(), renderPresentHwnd, &desc, nullptr, nullptr,
+			renderPresentSwapChain.put());
+	}
+	if (FAILED(hr)) {
+		REX::WARN("[FG] bRenderGPUPresent: CreateSwapChainForHwnd failed (hr={:#010x}); render GPU will run without a D3D11 Present",
+			static_cast<std::uint32_t>(hr));
+		return;
+	}
+
+	REX::INFO("[FG] D3D11 frame-boundary swap chain ready (16x16 hidden window, {}{}): gives the render GPU driver a real Present every frame",
+		effectName, renderPresentAllowTearing ? ", ALLOW_TEARING" : "");
 }
 
 ID3D12Resource* DX12SwapChain::HudlessStandInFor(UINT a_slot)
@@ -594,10 +682,57 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 		renderGpuTimer.DiscardOpen(d3d11Context.get());
 	}
 
+	// If FO4Isotope is active and exports its last presentation mapping, capture it before the UI-tile
+	// packer and display GPU's CompositeMapped pass (zero GPU sync; Isotope just ran DrawPresentation
+	// right before our Present).
+	bool hasIsotopeMapping = false;
+	IsotopePresentationMapping isotopeMapping{};
+	{
+		using PFN_GetIsotopeMapping = bool (*)(void*, std::uint32_t) noexcept;
+		static const PFN_GetIsotopeMapping getIsotopeMapping = []() -> PFN_GetIsotopeMapping {
+			HMODULE mod = GetModuleHandleA("FO4Isotope.dll");
+			if (!mod)
+				return nullptr;
+			auto fn = reinterpret_cast<PFN_GetIsotopeMapping>(GetProcAddress(mod, "FO4Isotope_GetLastPresentationMapping"));
+			if (fn)
+				REX::INFO("[FG] FO4Isotope_GetLastPresentationMapping resolved: per-frame HDR mapping active");
+			else
+				REX::WARN("[FG] FO4Isotope.dll loaded without FO4Isotope_GetLastPresentationMapping export; update FO4Isotope.dll for exact HDR10 multi-GPU upscaling");
+			return fn;
+		}();
+		if (getIsotopeMapping && getIsotopeMapping(&isotopeMapping, sizeof(isotopeMapping))) {
+			hasIsotopeMapping = true;
+			isotopeMapping.reserved0 = upscaling->frameSceneDomain[frameIndex];
+			static uint32_t lastMode = 0xFFFFFFFFu;
+			static uint32_t lastEncoded = 0xFFFFFFFFu;
+			static uint32_t lastSceneDomain = 0xFFFFFFFFu;
+			static uint32_t lastAssumed = 0xFFFFFFFFu;
+			static float lastMenuWhite = -1.0f;
+			static float lastPeakWhite = -1.0f;
+			static int mappingLogs = 0;
+			const auto& m = isotopeMapping;
+			if (mappingLogs < 20 &&
+				(m.mode != lastMode || m.sharedUiEncoded != lastEncoded || m.reserved0 != lastSceneDomain ||
+					m.assumedContent != lastAssumed || m.uiPaperWhiteNits != lastMenuWhite || m.displayPeakNits != lastPeakWhite)) {
+				lastMode = m.mode;
+				lastEncoded = m.sharedUiEncoded;
+				lastSceneDomain = m.reserved0;
+				lastAssumed = m.assumedContent;
+				lastMenuWhite = m.uiPaperWhiteNits;
+				lastPeakWhite = m.displayPeakNits;
+				++mappingLogs;
+				REX::INFO("[FG] FO4Isotope presentation mapping: {}x{} mode={} sharedUiEncoded={} sceneDomain={} assumedContent={} menuWhite={:.1f} refWhite={:.1f} peakWhite={:.1f}",
+					m.width, m.height, m.mode, m.sharedUiEncoded, m.reserved0, m.assumedContent, m.uiPaperWhiteNits,
+					m.sceneReferenceWhiteNits, m.displayPeakNits);
+			}
+		}
+	}
+
 	// For DLSS-G: generate UI extraction buffer, then present the HUDLess (clean scene)
 	// to the swap chain instead of the full frame. DLSS-G warps whatever is in the swap chain,
 	// so presenting HUDLess prevents UI from being warped. UIColorAndAlpha tells DLSS-G
 	// to composite UI on top of both real and interpolated frames.
+	bool useUITiles = false;
 	if (upscaling->activeFrameGenType == Upscaling::FrameGenType::kDLSSG &&
 		upscaling->setupBuffers && upscaling->imagespaceComplete)
 	{
@@ -615,11 +750,19 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 	}
 	else
 	{
-		// FSR3 / XeSS / fallback: copy proxy backbuffer (full frame with UI) as before
-		if (enbLoaded)
-			d3d11Context->CopyResource(swapChainBufferWrapped[frameIndex]->resource11, swapChainBufferProxyENB->resource11);
-		else
-			d3d11Context->CopyResource(swapChainBufferWrapped[frameIndex]->resource11, swapChainBufferProxy->resource.get());
+		// bSendUITilesOnly: pack only dirty 32x32 UI tiles on the render GPU and skip the 31.6 MB full-frame copy.
+		if (secondaryGPU && !enbLoaded && swapChainBufferProxy && upscaling->uiTilesActive) {
+			useUITiles = upscaling->PrepareUITilesFrame(d3d11Context.get(), frameIndex,
+				upscaling->frameUpscaled[frameIndex], swapChainBufferProxy->srv.get(),
+				&isotopeMapping, hasIsotopeMapping);
+		}
+		if (!useUITiles) {
+			// FSR3 / XeSS / fallback: copy proxy backbuffer (full frame with UI) as before
+			if (enbLoaded)
+				d3d11Context->CopyResource(swapChainBufferWrapped[frameIndex]->resource11, swapChainBufferProxyENB->resource11);
+			else
+				d3d11Context->CopyResource(swapChainBufferWrapped[frameIndex]->resource11, swapChainBufferProxy->resource.get());
+		}
 	}
 
 	const bool crossAdapter = secondaryGPU && bridge->IsActive();
@@ -635,6 +778,28 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 	FramePacket packet{};
 	packet.slot = frameIndex;
 	packet.crossAdapter = crossAdapter;
+	packet.useUITiles = useUITiles;
+	if (crossAdapter) {
+		const uint32_t tileLanesMask =
+			(upscaling->uiTileMapLane >= 0 ? (1u << upscaling->uiTileMapLane) : 0u) |
+			(upscaling->uiTileAtlasLane >= 0 ? (1u << upscaling->uiTileAtlasLane) : 0u);
+		if (useUITiles && finalFrameLane >= 0) {
+			packet.skipLaneMask = 1u << finalFrameLane;
+		} else {
+			packet.skipLaneMask = tileLanesMask;
+		}
+		// In second-GPU FSR 4.1 mode, non-upscaled frames (main menu, loading screens, Pip-Boy, etc.)
+		// never run FSR 4.1 or frame generation: skip transferring the unused scene/depth/MV lanes
+		// (cuts loading-screen and menu PCIe traffic from 87.9 MB -> 31.6 MB/frame).
+		if (SecondaryUpscale::GetSingleton()->Planned() && !upscaling->frameUpscaled[frameIndex]) {
+			if (upscaling->sceneLane >= 0)
+				packet.skipLaneMask |= (1u << upscaling->sceneLane);
+			if (upscaling->depthLane >= 0)
+				packet.skipLaneMask |= (1u << upscaling->depthLane);
+			if (upscaling->motionLane >= 0)
+				packet.skipLaneMask |= (1u << upscaling->motionLane);
+		}
+	}
 
 	// Wait for D3D11 to finish
 	DX::ThrowIfFailed(d3d11Context->Signal(d3d11Fence.get(), ++fenceValue));
@@ -643,6 +808,16 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 	// commands (and the signal the render GPU's copy waits for) to the GPU now.
 	if (threaded)
 		d3d11Context->Flush();
+	// Give the render GPU's D3D11 driver (e.g. nvwgf2umx.dll) a real frame-boundary Present so per-frame
+	// driver heuristics/optimizations stay active (plans/SLOW-SESSIONS.md H1.3).
+	if (renderPresentSwapChain && !renderPresentFailed && upscaling->settings.renderGPUPresent) {
+		const HRESULT hrPresent = renderPresentSwapChain->Present(0, renderPresentAllowTearing ? DXGI_PRESENT_ALLOW_TEARING : 0u);
+		if (FAILED(hrPresent)) {
+			renderPresentFailed = true;
+			REX::WARN("[FG] bRenderGPUPresent: hidden D3D11 Present failed (hr={:#010x}); disabling for the rest of this session",
+				static_cast<std::uint32_t>(hrPresent));
+		}
+	}
 	if (crossAdapter) {
 		// A frame whose hooks did not run sends all its lanes here: at this frame's render size too.
 		upscaling->LatchLaneExtent();
@@ -654,7 +829,7 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 			if (threaded)
 				bridgeLock = bridge->LockFrame();
 			bridge->SetFrameExtent(packet.extentWidth, packet.extentHeight);
-			packet.transferred = SUCCEEDED(bridge->Transfer(d3d12Fence.get(), fenceValue, frameIndex));
+			packet.transferred = SUCCEEDED(bridge->Transfer(d3d12Fence.get(), fenceValue, frameIndex, {}, packet.skipLaneMask));
 			packet.bridgeFrame = bridge->SlotFrame(frameIndex);
 			if (threaded)
 				bridgeLock.unlock();
@@ -698,48 +873,9 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 	packet.ffx.sendHudlessFrame = upscaling->settings.sendHudlessFrame;
 	if (upscaling->activeFrameGenType == Upscaling::FrameGenType::kFSR3)
 		FidelityFX::CaptureGameState(packet.ffx);
-	// If FO4Isotope is active and exports its last presentation mapping, capture it for the display GPU's
-	// CompositeMapped pass (zero GPU sync; Isotope just ran DrawPresentation right before our Present).
-	{
-		using PFN_GetIsotopeMapping = bool (*)(void*, std::uint32_t) noexcept;
-		static const PFN_GetIsotopeMapping getIsotopeMapping = []() -> PFN_GetIsotopeMapping {
-			HMODULE mod = GetModuleHandleA("FO4Isotope.dll");
-			if (!mod)
-				return nullptr;
-			auto fn = reinterpret_cast<PFN_GetIsotopeMapping>(GetProcAddress(mod, "FO4Isotope_GetLastPresentationMapping"));
-			if (fn)
-				REX::INFO("[FG] FO4Isotope_GetLastPresentationMapping resolved: per-frame HDR mapping active");
-			else
-				REX::WARN("[FG] FO4Isotope.dll loaded without FO4Isotope_GetLastPresentationMapping export; update FO4Isotope.dll for exact HDR10 multi-GPU upscaling");
-			return fn;
-		}();
-		if (getIsotopeMapping && getIsotopeMapping(&packet.isotopeMapping, sizeof(packet.isotopeMapping))) {
-			packet.hasIsotopeMapping = true;
-			packet.isotopeMapping.reserved0 = upscaling->frameSceneDomain[frameIndex];
-			static uint32_t lastMode = 0xFFFFFFFFu;
-			static uint32_t lastEncoded = 0xFFFFFFFFu;
-			static uint32_t lastSceneDomain = 0xFFFFFFFFu;
-			static uint32_t lastAssumed = 0xFFFFFFFFu;
-			static float lastMenuWhite = -1.0f;
-			static float lastPeakWhite = -1.0f;
-			static int mappingLogs = 0;
-			const auto& m = packet.isotopeMapping;
-			if (mappingLogs < 20 &&
-				(m.mode != lastMode || m.sharedUiEncoded != lastEncoded || m.reserved0 != lastSceneDomain ||
-					m.assumedContent != lastAssumed || m.uiPaperWhiteNits != lastMenuWhite || m.displayPeakNits != lastPeakWhite)) {
-				lastMode = m.mode;
-				lastEncoded = m.sharedUiEncoded;
-				lastSceneDomain = m.reserved0;
-				lastAssumed = m.assumedContent;
-				lastMenuWhite = m.uiPaperWhiteNits;
-				lastPeakWhite = m.displayPeakNits;
-				++mappingLogs;
-				REX::INFO("[FG] FO4Isotope presentation mapping: {}x{} mode={} sharedUiEncoded={} sceneDomain={} assumedContent={} menuWhite={:.1f} refWhite={:.1f} peakWhite={:.1f}",
-					m.width, m.height, m.mode, m.sharedUiEncoded, m.reserved0, m.assumedContent, m.uiPaperWhiteNits,
-					m.sceneReferenceWhiteNits, m.displayPeakNits);
-			}
-		}
-	}
+	packet.hasIsotopeMapping = hasIsotopeMapping;
+	if (hasIsotopeMapping)
+		packet.isotopeMapping = isotopeMapping;
 	packet.presentQpc = packet.ffx.qpc;
 	if (!packet.presentQpc.QuadPart)
 		QueryPerformanceCounter(&packet.presentQpc);
@@ -965,7 +1101,7 @@ bool DX12SwapChain::PresentDisplaySide(const FramePacket& a_packet)
 	if (presentPass) {
 		upscaledFrame = upscaleLanes && a_packet.frameUpscaled && secondaryUpscale->FinishSubmit(slot);
 		secondaryUpscale->RecordPresent(commandLists[slot].get(), slot, upscaledFrame, backBuffer,
-			a_packet.hasIsotopeMapping ? &a_packet.isotopeMapping : nullptr, &a_packet.postProcess);
+			a_packet.hasIsotopeMapping ? &a_packet.isotopeMapping : nullptr, &a_packet.postProcess, a_packet.useUITiles);
 	}
 
 	// Transfer frame to swap chain buffer (single-GPU path). Back buffers in another format than the

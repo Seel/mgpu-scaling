@@ -70,6 +70,8 @@ struct FramePacket
 	bool crossAdapter = false;         // second GPU, transport up at Present
 	bool transferred = false;          // the bridge's Transfer succeeded
 	bool frameUpscaled = false;        // PostDisplay sent the scene for FSR 4.1 on the display GPU
+	bool useUITiles = false;           // bSendUITilesOnly: this frame sent tileMap + tileAtlas instead of final frame
+	uint32_t skipLaneMask = 0;         // lanes omitted from Transfer/Unpack for this frame
 	bool wantFrameGeneration = false;  // the game's state allows it (the display side adds its own checks)
 	float upscaleJitterX = 0.0f;       // the upscaler's jitter for this frame (render pixels)
 	float upscaleJitterY = 0.0f;

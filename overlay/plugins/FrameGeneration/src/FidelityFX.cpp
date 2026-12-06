@@ -446,8 +446,37 @@ bool FidelityFX::CreateContexts(IDXGIFactory5* a_dxgiFactory, DXGI_SWAP_CHAIN_DE
 		LogModule(kLoaderDll);
 		LogModule(kFrameGenDll);
 		LogEnvironment(a_window);
+		cpuSpinReduced = false;
+		if (upscaling->settings.fsrReduceCpuSpin)
+			ApplyFramePacingTuning(true);
 	}
 	return true;
+}
+
+void FidelityFX::ApplyFramePacingTuning(bool a_reduceCpuSpin)
+{
+	if (runtime != Runtime::kSDK24 || !swapChainContext)
+		return;
+	FfxApiSwapchainFramePacingTuning tuning{};
+	tuning.safetyMarginInMs = 0.1f;
+	tuning.varianceFactor = 0.1f;
+	tuning.allowHybridSpin = a_reduceCpuSpin;
+	tuning.hybridSpinTime = 2u;
+	tuning.allowWaitForSingleObjectOnFence = a_reduceCpuSpin;
+
+	ffxConfigureDescFrameGenerationSwapChainKeyValueDX12 cfg{};
+	cfg.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_KEYVALUE_DX12;
+	cfg.key = FFX_API_CONFIGURE_FG_SWAPCHAIN_KEY_FRAMEPACINGTUNING;
+	cfg.ptr = &tuning;
+
+	const uint32_t rc = ffxModule.Configure(&swapChainContext, &cfg.header);
+	cpuSpinReduced = a_reduceCpuSpin;
+	if (rc == FFX_API_RETURN_OK) {
+		REX::INFO("[FSR] swap chain frame pacing tuning: bFSRReduceCpuSpin={} (allowWaitForSingleObjectOnFence={}, allowHybridSpin={})",
+			a_reduceCpuSpin, tuning.allowWaitForSingleObjectOnFence, tuning.allowHybridSpin);
+	} else {
+		REX::WARN("[FSR] setting swap chain frame pacing tuning failed: {} ({})", ffxm::ReturnCodeName(rc), rc);
+	}
 }
 
 void FidelityFX::DestroyContexts(IDXGISwapChain4** a_swapChain)
@@ -780,6 +809,9 @@ void FidelityFX::Present(const FrameInputs& a_inputs)
 	}
 	auto depth = upscaling->depthBufferShared12[a_inputs.slot].get();
 	auto motionVectors = upscaling->motionVectorBufferShared12[a_inputs.slot].get();
+
+	if (runtime == Runtime::kSDK24 && swapChainContext && upscaling->settings.fsrReduceCpuSpin != cpuSpinReduced)
+		ApplyFramePacingTuning(upscaling->settings.fsrReduceCpuSpin);
 
 	ffx::ConfigureDescFrameGeneration configParameters{};
 

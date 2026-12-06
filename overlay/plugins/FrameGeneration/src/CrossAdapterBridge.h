@@ -197,11 +197,11 @@ public:
 
 	// Once per game frame, after the D3D11 context signalled a_producerFenceA
 	// (the fence object opened on device A) to a_producerValue. Finishes the frame's
-	// transfer: copies every lane the early hooks did not, signals copy-done (the D3D11
-	// gate and the next reuse of the slot wait for it) and updates the statistics.
+	// transfer: copies every lane the early hooks did not (skipping bits set in a_skipLaneMask),
+	// signals copy-done (the D3D11 gate and the next reuse of the slot wait for it) and updates stats.
 	// a_presentQpc: optional QPC when the game thread entered Present (0 = use Transfer's start).
 	HRESULT Transfer(ID3D12Fence* a_producerFenceA, UINT64 a_producerValue, UINT a_slot,
-		LARGE_INTEGER a_presentQpc = {});
+		LARGE_INTEGER a_presentQpc = {}, uint32_t a_skipLaneMask = 0);
 
 	// Called from the frame hook at which this lane group's sources become final (depth and
 	// motion vectors after the world pass, HUD-less after its capture). The first call of a
@@ -451,8 +451,9 @@ private:
 	// The lane's VRAM block (a GPU upload heap, or PeerCopy's block plus a landing heap) and A's view of
 	// the block. False (logged) when any of it fails; the caller then turns the direct copy off.
 	bool AddDirectLane(Lane& a_lane, UINT64 a_heapSize);
-	// D3D12 route: the lane's GPU upload heap on B, mapped. False (logged by the caller) on failure.
-	HRESULT CreateUploadHeapBlock(Lane& a_lane, UINT64 a_heapSize, void*& a_mapped);
+	// D3D12 route: the lane's GPU upload heap on B, mapped. a_allocSize >= a_heapSize lets small
+	// lanes avoid AMD's small-heap sub-allocator so OpenExistingHeapFromAddress succeeds on A.
+	HRESULT CreateUploadHeapBlock(Lane& a_lane, UINT64 a_heapSize, UINT64 a_allocSize, void*& a_mapped);
 	// Where B's unpack reads a directly copied lane: the block (D3D12 route) or the landing heap (Vulkan).
 	static ID3D12Resource* DirectSourceB(const Lane& a_lane) noexcept
 	{
@@ -562,6 +563,7 @@ private:
 	std::array<std::array<UINT64, kMaxLanes>, kSlots> slotLaneValue{};
 	std::array<bool, kSlots> slotDirect{};
 	std::array<UINT64, kSlots> slotLastLaneValue{};
+	std::array<uint32_t, kSlots> slotSkipLaneMask{};
 
 	// Early transfer: the frame is started by the first hook that has data ready.
 	bool frameStarted = false;                          // a frame hook ran before Present

@@ -1,8 +1,12 @@
 # Plan: sessions that run slow after a load screen
 
-Status: written 2026-11-09 ~18:30 for the next session. Nothing here is built yet except the
-diagnostics listed under "What exists". The display thread itself (DISPLAY-THREAD.md) works and is
-not the cause: the same thing happened with FFX's Present on the game thread (17:16, 17:19).
+Status: **ROOT CAUSE CONFIRMED (2026-12-06 — H1.3).**
+- Adding `[module.dll+0xoffset]` to `threads:` identified the `prio 1` 74–86% CPU thread as `nvwgf2umx.dll+0xfd668c` (NVIDIA's D3D11 driver worker thread).
+- Toggling NVIDIA Profile Inspector `Threaded optimization` (`On` / `Off`) did not fix it (NVIDIA's D3D11 driver worker thread is always active).
+- Setting `cetweaks`'s `iRenderer_D3D11FramePresent = 2` (which gives the render GPU's D3D11 driver a real frame-boundary `Present` when borderless windowed — its `1 = auto` did not detect `AAAMGPUScaling.dll`) immediately dropped `nvwgf2umx.dll+0xfd668c` from **74–86% → 21–25% CPU** and restored a locked **70.8 game fps / 141.6 presented fps** with `5.97 ms` limiter slack.
+- Fixed directly in `AAAMGPUScaling.dll`: `DX12SwapChain::CreateRenderGPUPresentSwapChain()` (`bRenderGPUPresent = 1` default, borderless windowed) presents a hidden 16×16 D3D11 swap chain on the render GPU once per frame so users get the fix automatically without needing `cetweaks`.
+
+*(Original investigation notes below, written 2026-11-09 ~18:30:)*
 
 ## The two symptoms
 

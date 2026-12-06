@@ -219,6 +219,16 @@ public:
 	bool secondaryGPU = false;
 	int finalFrameLane = -1;
 
+	// Render-GPU D3D11 frame-boundary swap chain (bRenderGPUPresent, plans/SLOW-SESSIONS.md H1.3):
+	// gives the render GPU's D3D11 driver (e.g. nvwgf2umx.dll) a real Present every frame in borderless
+	// windowed mode so per-frame driver heuristics/optimizations never stall.
+	bool swapChainWindowed = true;
+	HWND renderPresentHwnd = nullptr;
+	winrt::com_ptr<IDXGISwapChain1> renderPresentSwapChain;
+	bool renderPresentAllowTearing = false;
+	bool renderPresentFailed = false;
+	void CreateRenderGPUPresentSwapChain();
+
 	ID3D12Device* GetInteropDevice() const { return interopDevice ? interopDevice.get() : d3d12Device.get(); }
 
 	void CreateD3D12Device(IDXGIAdapter* a_adapter);
