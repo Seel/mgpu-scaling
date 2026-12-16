@@ -250,12 +250,13 @@ namespace
 {
 	// CrossAdapterBridge's exit callback: stop TransferThread first (so nothing pushes new work to
 	// DisplayThread), then DisplayThread (drops unstarted frames; an in-progress FFX Present gets up to 2 s).
-	bool StopDisplayThreadForExit() noexcept
+	CrossAdapterBridge::ExitWorkers StopDisplayThreadForExit() noexcept
 	{
 		auto* sc = DX12SwapChain::GetSingleton();
-		const bool transferStopped = sc->transferThread.Stop(2000, true);
-		const bool displayStopped = sc->displayThread.Stop(2000, true);
-		return transferStopped && displayStopped;
+		CrossAdapterBridge::ExitWorkers workers;
+		workers.transferStopped = sc->transferThread.Stop(2000, true);
+		workers.displayStopped = sc->displayThread.Stop(2000, true);
+		return workers;
 	}
 }
 

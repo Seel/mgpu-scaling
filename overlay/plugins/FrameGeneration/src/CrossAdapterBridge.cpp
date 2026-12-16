@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstdio>
+#include <cstring>
 #include <format>
 #include <optional>
 #include <string>
@@ -264,18 +266,70 @@ namespace
 		       static_cast<double>(a_frequency.QuadPart);
 	}
 
-	// ---- bDirectGPUCopy: process-exit hooks --------------------------------------------------
+	// ---- bDirectGPUCopy: process-exit & crash hooks ------------------------------------------
 	//
 	// The render GPU's heaps on the display GPU's VRAM blocks must be closed while both drivers are still
 	// loaded and before the blocks go. At DLL_PROCESS_DETACH the drivers (loaded after this DLL) have
-	// already been detached, and TerminateProcess runs no detach at all. So the two ways a process ends
-	// are hooked: ntdll!RtlExitUserProcess (behind ExitProcess and the CRT's exit) and
-	// kernelbase!TerminateProcess. Fallout4.exe imports both.
+	// already been detached, TerminateProcess runs no detach at all, and an unhandled crash (CTD) either
+	// lets Buffout 4 suspend worker threads before calling TerminateProcess or lets WER kill the process
+	// from outside without calling any user-mode exit function.
+	//
+	// Required hooks (bDirectGPUCopy stays off without them):
+	//   - ntdll!RtlExitUserProcess     (behind ExitProcess and CRT exit)
+	//   - kernelbase!TerminateProcess  (how Fallout4.exe and crash handlers terminate)
+	// Best-effort crash hooks (zero per-frame cost):
+	//   - kernelbase!UnhandledExceptionFilter  (runs BEFORE Buffout 4's filter suspends threads & BEFORE WER)
+	//   - ntdll!NtTerminateProcess             (direct NT termination bypassing kernelbase)
+	//   - ucrtbase!abort                       (catches std::abort / std::terminate BEFORE UCRT __fastfail)
 
 	using ExitUserProcessFn = void(NTAPI*)(LONG);
 	using TerminateProcessFn = BOOL(WINAPI*)(HANDLE, UINT);
+	using NtTerminateProcessFn = LONG(NTAPI*)(HANDLE, LONG);
+	using UnhandledExceptionFilterFn = LONG(WINAPI*)(EXCEPTION_POINTERS*);
+	using AbortFn = void(__cdecl*)();
+
 	ExitUserProcessFn exitUserProcessOriginal = nullptr;
 	TerminateProcessFn terminateProcessOriginal = nullptr;
+	NtTerminateProcessFn ntTerminateProcessOriginal = nullptr;
+	UnhandledExceptionFilterFn unhandledExceptionFilterOriginal = nullptr;
+	AbortFn abortOriginal = nullptr;
+
+	// Pre-created sleeping thread with a fresh 1 MiB stack for STATUS_STACK_OVERFLOW crashes, where the
+	// faulting thread cannot safely run OnProcessExit on its exhausted guard stack.
+	HANDLE emergencyStartEvent = nullptr;
+	HANDLE emergencyDoneEvent = nullptr;
+	std::atomic<DWORD> emergencyThreadId{ 0 };
+	std::atomic<const char*> emergencyWhy{ nullptr };
+
+	DWORD WINAPI EmergencyTeardownThreadProc(LPVOID) noexcept
+	{
+		emergencyThreadId.store(GetCurrentThreadId(), std::memory_order_release);
+		gtt::IgnoreThisThread();
+		SetThreadDescription(GetCurrentThread(), L"MGPU Scaling emergency teardown");
+		if (WaitForSingleObject(emergencyStartEvent, INFINITE) == WAIT_OBJECT_0) {
+			const char* why = emergencyWhy.load(std::memory_order_acquire);
+			CrossAdapterBridge::GetSingleton()->OnProcessExit(why ? why : "unhandled crash");
+			SetEvent(emergencyDoneEvent);
+		}
+		return 0;
+	}
+
+	bool StartEmergencyTeardownThread() noexcept
+	{
+		static bool started = false;
+		if (started)
+			return emergencyStartEvent && emergencyDoneEvent;
+		started = true;
+		emergencyStartEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+		emergencyDoneEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+		if (!emergencyStartEvent || !emergencyDoneEvent)
+			return false;
+		HANDLE thread = CreateThread(nullptr, 1024 * 1024, &EmergencyTeardownThreadProc, nullptr, 0, nullptr);
+		if (!thread)
+			return false;
+		CloseHandle(thread);  // detached; never destroyed at DLL_PROCESS_DETACH
+		return true;
+	}
 
 	void NTAPI ExitUserProcessHook(LONG a_status)
 	{
@@ -290,10 +344,41 @@ namespace
 		return terminateProcessOriginal(a_process, a_exitCode);
 	}
 
+	LONG NTAPI NtTerminateProcessHook(HANDLE a_process, LONG a_exitStatus)
+	{
+		// ProcessHandle == nullptr terminates all sibling threads of the current process (during exit).
+		if (a_process == nullptr || a_process == GetCurrentProcess() || GetProcessId(a_process) == GetCurrentProcessId())
+			CrossAdapterBridge::GetSingleton()->OnProcessExit("the process is terminating (NtTerminateProcess)");
+		return ntTerminateProcessOriginal(a_process, a_exitStatus);
+	}
+
+	LONG WINAPI UnhandledExceptionFilterHook(EXCEPTION_POINTERS* a_info)
+	{
+		const DWORD code = (a_info && a_info->ExceptionRecord) ? a_info->ExceptionRecord->ExceptionCode : 0;
+		const bool ignore = code == DBG_PRINTEXCEPTION_C || code == DBG_PRINTEXCEPTION_WIDE_C ||
+		                    ((code == EXCEPTION_BREAKPOINT || code == EXCEPTION_SINGLE_STEP) && IsDebuggerPresent());
+		if (!ignore) {
+			if (code == STATUS_STACK_OVERFLOW) {
+				// Avoid formatting or stack allocations on an exhausted stack.
+				CrossAdapterBridge::GetSingleton()->OnProcessExitEmergency("unhandled stack overflow (0xC00000FD)");
+			} else {
+				char reason[64];
+				std::snprintf(reason, sizeof(reason), "unhandled exception (0x%08lX)", code);
+				CrossAdapterBridge::GetSingleton()->OnProcessExit(reason);
+			}
+		}
+		return unhandledExceptionFilterOriginal(a_info);
+	}
+
+	void __cdecl AbortHook()
+	{
+		CrossAdapterBridge::GetSingleton()->OnProcessExit("the process is aborting (ucrtbase!abort)");
+		abortOriginal();
+	}
+
 	// The detour library copies the entry's first instructions (a 5-byte jump's worth) into its trampoline
 	// without fixing RIP-relative ones. Only hook an entry whose first instructions are ones known not to
-	// be relative: the usual prologue forms. (Win10 19045: RtlExitUserProcess starts push rbx / sub rsp,
-	// TerminateProcess mov [rsp+8],rbx.) Anything else: no hook, and then no direct copy.
+	// be relative: the usual prologue forms and x64 syscall stubs.
 	size_t PrologueInstructionLength(const std::uint8_t* a_code)
 	{
 		const std::uint8_t b0 = a_code[0];
@@ -313,13 +398,15 @@ namespace
 			return 3;  // mov r64, r64
 		if ((b0 == 0x8B || b0 == 0x89) && (b1 & 0xC0) == 0xC0)
 			return 2;  // mov r32, r32
+		if (b0 == 0xB8)
+			return 5;  // mov eax, imm32 (x64 ntdll syscall stub)
 		return 0;
 	}
 
 	bool SafeToDetour(std::uintptr_t a_entry)
 	{
 		if (stl::detail::HookedEntryTarget(a_entry))
-			return true;  // another hook's jump: DetourOrChain chains behind it, nothing is copied
+			return true;  // chained via near stub (nothing copied)
 		const auto* code = reinterpret_cast<const std::uint8_t*>(a_entry);
 		size_t covered = 0;
 		while (covered < 5) {
@@ -331,36 +418,149 @@ namespace
 		return true;
 	}
 
+	// Allocates a 14-byte absolute jump stub (FF 25 00000000 <a_thunk>) within +-1.5 GiB of a_entry so we can
+	// safely chain behind another module's hook in a system DLL (ntdll/kernelbase/ucrtbase are >2 GiB from
+	// Fallout4.exe's REL::GetTrampoline(), so DetourOrChain cannot be used on them).
+	std::uintptr_t AllocNearJumpStub(std::uintptr_t a_entry, std::uintptr_t a_thunk) noexcept
+	{
+		constexpr std::uintptr_t kMaxSpan = 0x60000000ull;  // 1.5 GiB
+		constexpr std::uintptr_t kGran = 0x10000ull;        // 64 KiB
+		const std::uintptr_t minAddr = a_entry > kMaxSpan ? (a_entry - kMaxSpan) : kGran;
+		const std::uintptr_t maxAddr = a_entry + kMaxSpan;
+		for (std::uintptr_t addr = minAddr; addr < maxAddr;) {
+			MEMORY_BASIC_INFORMATION mbi{};
+			if (!VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)))
+				break;
+			const auto regionEnd = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+			if (mbi.State == MEM_FREE && mbi.RegionSize >= kGran) {
+				const std::uintptr_t candidate = (addr + kGran - 1) & ~(kGran - 1);
+				if (candidate + 4096 <= regionEnd && candidate >= minAddr && candidate < maxAddr) {
+					if (void* page = VirtualAlloc(reinterpret_cast<LPVOID>(candidate), 4096,
+							MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)) {
+						auto* stub = static_cast<std::uint8_t*>(page);
+						stub[0] = 0xFF;
+						stub[1] = 0x25;
+						stub[2] = 0x00;
+						stub[3] = 0x00;
+						stub[4] = 0x00;
+						stub[5] = 0x00;
+						std::memcpy(stub + 6, &a_thunk, sizeof(a_thunk));
+						DWORD oldProt = 0;
+						VirtualProtect(page, 4096, PAGE_EXECUTE_READ, &oldProt);
+						FlushInstructionCache(GetCurrentProcess(), page, 14);
+						return reinterpret_cast<std::uintptr_t>(page);
+					}
+				}
+			}
+			if (regionEnd <= addr)
+				break;
+			addr = regionEnd;
+		}
+		return 0;
+	}
+
+	std::uintptr_t DetourSystemApi(std::uintptr_t a_entry, std::uintptr_t a_thunk, const char* a_name)
+	{
+		if (!a_entry)
+			return 0;
+		if (const auto previous = stl::detail::HookedEntryTarget(a_entry)) {
+			const auto stub = AllocNearJumpStub(a_entry, a_thunk);
+			if (!stub) {
+				REX::WARN("[FG-GPU1] exit/crash hook: {} at {:#x} was already hooked and no nearby stub could be allocated",
+					a_name, a_entry);
+				return 0;
+			}
+			const auto delta = static_cast<std::intptr_t>(stub) - static_cast<std::intptr_t>(a_entry + 5);
+			if (delta < INT32_MIN || delta > INT32_MAX)
+				return 0;
+			DWORD oldProt = 0;
+			if (!VirtualProtect(reinterpret_cast<LPVOID>(a_entry), 6, PAGE_EXECUTE_READWRITE, &oldProt))
+				return 0;
+			auto* code = reinterpret_cast<std::uint8_t*>(a_entry);
+			const bool wasSixByte = (code[0] == 0xFF && code[1] == 0x25);
+			code[0] = 0xE9;
+			const auto rel = static_cast<std::int32_t>(delta);
+			std::memcpy(code + 1, &rel, sizeof(rel));
+			if (wasSixByte)
+				code[5] = 0x90;
+			VirtualProtect(reinterpret_cast<LPVOID>(a_entry), 6, oldProt, &oldProt);
+			FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(a_entry), 6);
+			REX::INFO("[HOOK] {} at {:#x} was already hooked by another module (jump to {:#x}); chained behind it via near stub",
+				a_name, a_entry, previous);
+			return previous;
+		}
+		if (!SafeToDetour(a_entry)) {
+			const auto* code = reinterpret_cast<const std::uint8_t*>(a_entry);
+			REX::WARN("[FG-GPU1] exit/crash hook: cannot detour {} safely on this Windows build (entry at {:#x} starts "
+					  "{:02X} {:02X} {:02X} {:02X} {:02X} {:02X} {:02X} {:02X})",
+				a_name, a_entry, code[0], code[1], code[2], code[3], code[4], code[5], code[6], code[7]);
+			return 0;
+		}
+		return Detours::X64::DetourFunction(a_entry, a_thunk);
+	}
+
 	bool InstallExitHooks()
 	{
 		static bool installed = false;
 		if (installed)
 			return true;
-		const auto exitEntry = reinterpret_cast<std::uintptr_t>(
-			GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlExitUserProcess"));
-		const auto terminateEntry = reinterpret_cast<std::uintptr_t>(
-			GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "TerminateProcess"));
+
+		const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+		const HMODULE kernelbase = GetModuleHandleW(L"kernelbase.dll");
+		const HMODULE ucrtbase = GetModuleHandleW(L"ucrtbase.dll");
+
+		const auto exitEntry = reinterpret_cast<std::uintptr_t>(ntdll ? GetProcAddress(ntdll, "RtlExitUserProcess") : nullptr);
+		const auto terminateEntry =
+			reinterpret_cast<std::uintptr_t>(kernelbase ? GetProcAddress(kernelbase, "TerminateProcess") : nullptr);
 		if (!exitEntry || !terminateEntry) {
 			REX::ERROR("[FG-GPU1] direct GPU copy: RtlExitUserProcess / TerminateProcess not found");
 			return false;
 		}
-		for (const auto entry : { exitEntry, terminateEntry }) {
-			if (!SafeToDetour(entry)) {
-				const auto* code = reinterpret_cast<const std::uint8_t*>(entry);
-				REX::ERROR("[FG-GPU1] direct GPU copy: cannot hook the process exit safely on this Windows build (entry at "
-						   "{:#x} starts {:02X} {:02X} {:02X} {:02X} {:02X} {:02X} {:02X} {:02X})",
-					entry, code[0], code[1], code[2], code[3], code[4], code[5], code[6], code[7]);
-				return false;
-			}
+		if (!SafeToDetour(exitEntry) || !SafeToDetour(terminateEntry)) {
+			const auto entry = !SafeToDetour(exitEntry) ? exitEntry : terminateEntry;
+			const auto* code = reinterpret_cast<const std::uint8_t*>(entry);
+			REX::ERROR("[FG-GPU1] direct GPU copy: cannot hook the process exit safely on this Windows build (entry at "
+					   "{:#x} starts {:02X} {:02X} {:02X} {:02X} {:02X} {:02X} {:02X} {:02X})",
+				entry, code[0], code[1], code[2], code[3], code[4], code[5], code[6], code[7]);
+			return false;
 		}
-		exitUserProcessOriginal = reinterpret_cast<ExitUserProcessFn>(stl::detail::DetourOrChain(exitEntry,
-			reinterpret_cast<std::uintptr_t>(&ExitUserProcessHook), "RtlExitUserProcess"));
-		terminateProcessOriginal = reinterpret_cast<TerminateProcessFn>(stl::detail::DetourOrChain(terminateEntry,
-			reinterpret_cast<std::uintptr_t>(&TerminateProcessHook), "TerminateProcess"));
+
+		const bool emergencyReady = StartEmergencyTeardownThread();
+
+		exitUserProcessOriginal = reinterpret_cast<ExitUserProcessFn>(
+			DetourSystemApi(exitEntry, reinterpret_cast<std::uintptr_t>(&ExitUserProcessHook), "RtlExitUserProcess"));
+		terminateProcessOriginal = reinterpret_cast<TerminateProcessFn>(
+			DetourSystemApi(terminateEntry, reinterpret_cast<std::uintptr_t>(&TerminateProcessHook), "TerminateProcess"));
 		installed = exitUserProcessOriginal && terminateProcessOriginal;
-		if (!installed)
+		if (!installed) {
 			REX::ERROR("[FG-GPU1] direct GPU copy: hooking the process exit failed");
-		return installed;
+			return false;
+		}
+
+		// Best-effort crash hooks: catch unhandled SEH CTDs (before Buffout 4 suspends threads or WER kills
+		// the process from outside), direct NtTerminateProcess calls, and UCRT std::abort() before __fastfail.
+		if (const auto ntTermEntry =
+				reinterpret_cast<std::uintptr_t>(ntdll ? GetProcAddress(ntdll, "NtTerminateProcess") : nullptr)) {
+			ntTerminateProcessOriginal = reinterpret_cast<NtTerminateProcessFn>(DetourSystemApi(ntTermEntry,
+				reinterpret_cast<std::uintptr_t>(&NtTerminateProcessHook), "NtTerminateProcess"));
+		}
+		if (const auto uefEntry = reinterpret_cast<std::uintptr_t>(
+				kernelbase ? GetProcAddress(kernelbase, "UnhandledExceptionFilter") : nullptr)) {
+			unhandledExceptionFilterOriginal = reinterpret_cast<UnhandledExceptionFilterFn>(DetourSystemApi(uefEntry,
+				reinterpret_cast<std::uintptr_t>(&UnhandledExceptionFilterHook), "UnhandledExceptionFilter"));
+		}
+		if (const auto abortEntry =
+				reinterpret_cast<std::uintptr_t>(ucrtbase ? GetProcAddress(ucrtbase, "abort") : nullptr)) {
+			abortOriginal = reinterpret_cast<AbortFn>(
+				DetourSystemApi(abortEntry, reinterpret_cast<std::uintptr_t>(&AbortHook), "ucrtbase!abort"));
+		}
+
+		REX::INFO("[FG-GPU1] exit/crash hooks installed: RtlExitUserProcess, TerminateProcess{}{}{}; emergency teardown thread {}",
+			ntTerminateProcessOriginal ? ", NtTerminateProcess" : "",
+			unhandledExceptionFilterOriginal ? ", UnhandledExceptionFilter" : "",
+			abortOriginal ? ", ucrtbase!abort" : "",
+			emergencyReady ? "ready" : "unavailable");
+		return true;
 	}
 
 	const char* TimingName(CrossAdapterBridge::LaneTiming a_timing)
@@ -741,6 +941,69 @@ bool CrossAdapterBridge::HasDirectMemory() const noexcept
 	return peer.Ready();
 }
 
+void CALLBACK CrossAdapterBridge::OnDeviceRemovedWait(PVOID a_context, BOOLEAN) noexcept
+{
+	auto* watch = static_cast<DeviceRemovedWatch*>(a_context);
+	if (!watch || !watch->owner)
+		return;
+	auto* bridge = watch->owner;
+	if (bridge->exiting.load(std::memory_order_acquire) || bridge->gpuLost.load(std::memory_order_acquire))
+		return;
+	ID3D12Device* device = (watch == &bridge->watchA) ? bridge->deviceA.get() : bridge->deviceB.get();
+	if (!device)
+		return;
+	const HRESULT reason = device->GetDeviceRemovedReason();
+	if (reason != S_OK)
+		bridge->MarkGpuLost(watch->which, reason);
+}
+
+void CrossAdapterBridge::StartDeviceRemovedWatch(DeviceRemovedWatch& a_watch, ID3D12Device* a_device,
+	const char* a_which) noexcept
+{
+	StopDeviceRemovedWatch(a_watch);
+	if (!a_device)
+		return;
+	if (FAILED(a_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(a_watch.fence.put()))))
+		return;
+	a_watch.event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+	if (!a_watch.event) {
+		a_watch.fence = nullptr;
+		return;
+	}
+	if (FAILED(a_watch.fence->SetEventOnCompletion(UINT64_MAX, a_watch.event))) {
+		CloseHandle(a_watch.event);
+		a_watch.event = nullptr;
+		a_watch.fence = nullptr;
+		return;
+	}
+	a_watch.owner = this;
+	a_watch.which = a_which;
+	if (!RegisterWaitForSingleObject(&a_watch.wait, a_watch.event, &OnDeviceRemovedWait, &a_watch, INFINITE,
+			WT_EXECUTEONLYONCE)) {
+		a_watch.wait = nullptr;
+		a_watch.owner = nullptr;
+		CloseHandle(a_watch.event);
+		a_watch.event = nullptr;
+		a_watch.fence = nullptr;
+	}
+}
+
+void CrossAdapterBridge::StopDeviceRemovedWatch(DeviceRemovedWatch& a_watch) noexcept
+{
+	if (a_watch.wait) {
+		// Block until any in-progress callback finishes before freeing the fence/event/device.
+		UnregisterWaitEx(a_watch.wait, INVALID_HANDLE_VALUE);
+		a_watch.wait = nullptr;
+	}
+	a_watch.owner = nullptr;
+	a_watch.which = nullptr;
+	a_watch.fence = nullptr;
+	if (a_watch.event) {
+		CloseHandle(a_watch.event);
+		a_watch.event = nullptr;
+	}
+}
+
 // ---------------------------------------------------------------------------------------
 // GpuTimer
 
@@ -885,6 +1148,16 @@ bool CrossAdapterBridge::Initialize(ID3D12Device* a_deviceA, ID3D12Device* a_dev
 	context11.copy_from(a_context11);
 	active = true;
 	asyncUnpack = a_asyncUnpack;
+
+	// Event-driven TDR/device-removed watches on both GPUs (D3D12 signals all fences to UINT64_MAX on
+	// device removal): zero per-frame polling overhead, asynchronous notification in microseconds.
+	StartDeviceRemovedWatch(watchA, deviceA.get(), "render");
+	StartDeviceRemovedWatch(watchB, deviceB.get(), "display");
+	if (watchA.wait && watchB.wait)
+		REX::INFO("[FG-GPU1] event-driven GPU-loss watches active on both devices (UINT64_MAX fence, zero per-frame polling)");
+	else
+		REX::WARN("[FG-GPU1] event-driven GPU-loss watch unavailable on {} device(s); relying on error/exit checks",
+			(!watchA.wait && !watchB.wait) ? "both" : (!watchA.wait ? "render" : "display"));
 
 	const auto check = [this](HRESULT a_hr, const char* a_what) {
 		if (FAILED(a_hr))
@@ -1336,6 +1609,30 @@ const char* CrossAdapterBridge::DirectRouteName() const noexcept
 	}
 }
 
+void CrossAdapterBridge::ReleaseDirectViewsA() noexcept
+{
+	// A's views first: they lock the blocks' pages, and a block freed under them is what hung the PC at exit
+	// with the first build.
+	for (auto& lane : lanes) {
+		lane.peerStagingA = nullptr;
+		lane.peerHeapA = nullptr;
+	}
+}
+
+void CrossAdapterBridge::ReleaseDirectBlocksB() noexcept
+{
+	// B's side: its own GPU upload heaps (D3D12 route) or landing heaps (Vulkan).
+	for (auto& lane : lanes) {
+		lane.blockB = nullptr;
+		lane.blockHeapB = nullptr;
+		lane.landingB = nullptr;
+		lane.landingHeapB = nullptr;
+		lane.peerMapped = nullptr;
+		lane.peerLane = -1;
+		lane.checkPending = {};
+	}
+}
+
 void CrossAdapterBridge::ReleaseDirectLanes(bool a_leak) noexcept
 {
 	if (a_leak) {
@@ -1350,21 +1647,8 @@ void CrossAdapterBridge::ReleaseDirectLanes(bool a_leak) noexcept
 			std::ignore = lane.landingHeapB.detach();
 		}
 	}
-	// A's views first: they lock the blocks' pages, and a block freed under them is what hung the PC at exit
-	// with the first build. Then B's side: its own GPU upload heaps (D3D12 route) or landing heaps (Vulkan).
-	for (auto& lane : lanes) {
-		lane.peerStagingA = nullptr;
-		lane.peerHeapA = nullptr;
-	}
-	for (auto& lane : lanes) {
-		lane.blockB = nullptr;
-		lane.blockHeapB = nullptr;
-		lane.landingB = nullptr;
-		lane.landingHeapB = nullptr;
-		lane.peerMapped = nullptr;
-		lane.peerLane = -1;
-		lane.checkPending = {};
-	}
+	ReleaseDirectViewsA();
+	ReleaseDirectBlocksB();
 }
 
 void CrossAdapterBridge::DisableDirectCopy()
@@ -1386,10 +1670,25 @@ bool CrossAdapterBridge::HookProcessExit()
 	return InstallExitHooks();
 }
 
+void CrossAdapterBridge::OnProcessExitEmergency(const char* a_why) noexcept
+{
+	if (emergencyStartEvent && emergencyDoneEvent &&
+		emergencyThreadId.load(std::memory_order_acquire) != GetCurrentThreadId()) {
+		const char* expected = nullptr;
+		if (emergencyWhy.compare_exchange_strong(expected, a_why ? a_why : "unhandled stack overflow",
+				std::memory_order_acq_rel)) {
+			SetEvent(emergencyStartEvent);
+		}
+		WaitForSingleObject(emergencyDoneEvent, 5000);
+		return;
+	}
+	OnProcessExit(a_why);
+}
+
 void CrossAdapterBridge::OnProcessExit(const char* a_why) noexcept
 {
-	// Once. A second call (another thread ending the process too, or a crash handler while this one runs)
-	// gives the first up to 5 s to finish, then lets the process end.
+	// Once. A second call (another thread ending the process too, or TerminateProcess after
+	// UnhandledExceptionFilter already cleaned up) gives the first up to 5 s to finish, then returns.
 	int expected = 0;
 	if (!exitState.compare_exchange_strong(expected, 1)) {
 		for (int i = 0; i < 500 && exitState.load() == 1; ++i)
@@ -1408,10 +1707,10 @@ void CrossAdapterBridge::OnProcessExit(const char* a_why) noexcept
 	active = false;
 	directCopy = false;
 
-	// Second-GPU mode: the worker threads drop the work they have not started and end. The display thread may
-	// be inside FFX's Present (where it does not hold the bridge); if either worker does not end in time,
-	// nothing is released below.
-	const bool workersStopped = !exitCallback || exitCallback();
+	// Second-GPU mode: stop TransferThread first (so nothing queues new work to DisplayThread), then
+	// DisplayThread (drops unstarted frames). Kept separate so Side A can still close peerHeapA if
+	// TransferThread stopped while DisplayThread is stuck inside FFX's Present.
+	const ExitWorkers workers = exitCallback ? exitCallback() : ExitWorkers{};
 
 	// On the render thread (where FO4 quits) the lock is free or already ours; on another thread wait for
 	// the frame being assembled to finish its submissions.
@@ -1421,37 +1720,92 @@ void CrossAdapterBridge::OnProcessExit(const char* a_why) noexcept
 	if (!HasDirectMemory())
 		return;  // nothing that spans the two GPUs: Windows ends the rest with the process
 
-	// Everything the GPUs were given that touches the blocks: the render GPU's lane copies (each signals the
-	// transfer fence), and the display GPU's reads (each signals readFenceB; on the Vulkan route after its
-	// copy out of the block). A GPU that was reset reports its fences complete: checked separately.
-	const char* leave = nullptr;
-	if (gpuLost)
-		leave = "a GPU was lost this session";
-	else if (!workersStopped)
-		leave = "a worker thread did not stop in time";
-	else if (!locked)
-		leave = "another thread kept the bridge for 2 s";
-	else if (transferFenceA && nextLaneValue && FAILED(WaitFence(transferFenceA.get(), nextLaneValue, 2000)))
-		leave = "the render GPU's copies into the display GPU's VRAM had not finished after 2 s";
-	else if (readFenceB && readValue && FAILED(WaitFence(readFenceB.get(), readValue, 2000)))
-		leave = "the display GPU's reads of its VRAM blocks had not finished after 2 s";
-	else if (!CheckDevices())
-		leave = "a GPU was lost";
+	// Step 1: Drain the render GPU (Side A) and close its peerHeapA views FIRST.
+	const char* leaveA = nullptr;
+	if (gpuLost) {
+		leaveA = "a GPU was lost this session";
+	} else if (!workers.transferStopped) {
+		leaveA = "the transfer thread did not stop in time";
+	} else if (!locked) {
+		leaveA = "another thread kept the bridge for 2 s";
+	} else if (!CheckDevices()) {
+		leaveA = "a GPU was lost";
+	} else if (transferFenceA && nextLaneValue) {
+		// Short natural drain first (normal quits finish in <10 ms). If the game crashed mid-frame
+		// between PostAlpha's unflushed D3D11 Signal and Present's Flush, copyQueueA would wait forever
+		// on lastProducerFenceA; CPU-signaling orphaned waits lets the queued copy finish cleanly into
+		// the still-valid VRAM blocks so we can safely unpin peerHeapA.
+		HRESULT hrA = WaitFence(transferFenceA.get(), nextLaneValue, 250);
+		if (FAILED(hrA) && CheckDevices()) {
+			if (lastProducerFenceA && lastProducerValue &&
+				lastProducerFenceA->GetCompletedValue() < lastProducerValue) {
+				REX::WARN("[FG-GPU1] direct GPU copy: render copy queue waiting on unflushed producer fence ({} < {}); "
+						  "CPU-signaling to drain after crash/exit",
+					lastProducerFenceA->GetCompletedValue(), lastProducerValue);
+				lastProducerFenceA->Signal(lastProducerValue);
+			}
+			if (consumedFenceB && lastConsumedWaitValue &&
+				consumedFenceB->GetCompletedValue() < lastConsumedWaitValue) {
+				REX::WARN("[FG-GPU1] direct GPU copy: render copy queue waiting on consumed fence ({} < {}); "
+						  "CPU-signaling to drain after crash/exit",
+					consumedFenceB->GetCompletedValue(), lastConsumedWaitValue);
+				consumedFenceB->Signal(lastConsumedWaitValue);
+			}
+			hrA = WaitFence(transferFenceA.get(), nextLaneValue, 2000);
+		}
+		if (!CheckDevices())
+			leaveA = "a GPU was lost while draining the render GPU";
+		else if (FAILED(hrA))
+			leaveA = "the render GPU's copies into the display GPU's VRAM had not finished after 2 s";
+	}
 
-	if (leave) {
+	if (leaveA) {
 		// Released by nobody: the singletons are never destroyed, so not at DLL detach either.
 		REX::WARN("[FG-GPU1] direct GPU copy: {}, but {}; nothing released (Windows frees the render GPU's views and the "
 				  "display GPU's VRAM blocks with the process)",
-			a_why, leave);
+			a_why, leaveA);
 		return;
 	}
 
-	// Both GPUs idle: the render GPU's views first (this ends its lock on the blocks' pages), then the display
-	// GPU's side, then the Vulkan side (it waits for its own queue).
-	ReleaseDirectLanes();
-	peer.Shutdown();
+	// Render GPU is idle and healthy: close A's views immediately. Once peerHeapA is gone, the cross-GPU
+	// BAR reference is broken even if Side B below cannot finish in time.
+	ReleaseDirectViewsA();
 	checkCpu = nullptr;
 	checkUploadA = nullptr;
+
+	// Step 2: Drain the display GPU's reads of its own VRAM blocks (Side B), then free the blocks.
+	const char* leaveB = nullptr;
+	if (!workers.displayStopped) {
+		leaveB = "the display thread did not stop in time";
+	} else if (readFenceB && readValue) {
+		HRESULT hrB = WaitFence(readFenceB.get(), readValue, 250);
+		if (FAILED(hrB) && CheckDevices()) {
+			if (displayDoneFenceB && lastDisplayDoneWaitValue &&
+				displayDoneFenceB->GetCompletedValue() < lastDisplayDoneWaitValue) {
+				REX::WARN("[FG-GPU1] direct GPU copy: display copy queue waiting on display-list fence ({} < {}); "
+						  "CPU-signaling to drain after crash/exit",
+					displayDoneFenceB->GetCompletedValue(), lastDisplayDoneWaitValue);
+				displayDoneFenceB->Signal(lastDisplayDoneWaitValue);
+			}
+			hrB = WaitFence(readFenceB.get(), readValue, 2000);
+		}
+		if (!CheckDevices())
+			leaveB = "a GPU was lost while draining the display GPU";
+		else if (FAILED(hrB))
+			leaveB = "the display GPU's reads of its VRAM blocks had not finished after 2 s";
+	} else if (!CheckDevices()) {
+		leaveB = "a GPU was lost";
+	}
+
+	if (leaveB) {
+		REX::WARN("[FG-GPU1] direct GPU copy: {}; render GPU idle, closed the render GPU's views of the display GPU's VRAM "
+				  "(display GPU blocks left to Windows: {})",
+			a_why, leaveB);
+		return;
+	}
+
+	ReleaseDirectBlocksB();
+	peer.Shutdown();
 	REX::INFO("[FG-GPU1] direct GPU copy: {}; both GPUs idle, closed the render GPU's views of the display GPU's VRAM, "
 			  "then freed the blocks",
 		a_why);
@@ -1470,11 +1824,19 @@ void CrossAdapterBridge::TripDirectCopy(const std::string& a_why)
 
 void CrossAdapterBridge::CheckDirectCopy(UINT a_reusedSlot)
 {
+	if (gpuLost.load(std::memory_order_acquire))
+		return;
 	const UINT64 finished = transferFenceA->GetCompletedValue();
+	if (finished == UINT64_MAX) {
+		CheckDevices();
+		return;
+	}
 	for (auto& lane : lanes) {
 		if (!lane.peerMapped)
 			continue;
 		for (UINT slot = 0; slot < slotCount; ++slot) {
+			if (gpuLost.load(std::memory_order_acquire))
+				return;
 			const UINT64 expected = lane.checkPending[slot];
 			if (!expected || expected > finished)
 				continue;  // nothing to check, or that copy is still running
@@ -1538,10 +1900,10 @@ ID3D12Resource* CrossAdapterBridge::Mirror(int a_lane, UINT a_slot) const noexce
 
 HRESULT CrossAdapterBridge::PrepareFrame(UINT a_slot)
 {
-	// Disabled per-frame device-removed polling: CheckDevices() still runs on errors (Fail) and at exit
-	// (OnProcessExit/Shutdown), avoiding two cross-driver GetDeviceRemovedReason calls on every transfer phase.
-	// if (!CheckDevices())
-	// 	return DXGI_ERROR_DEVICE_REMOVED;
+	// Event-driven TDR detection (watchA/watchB UINT64_MAX fence callbacks) sets gpuLost asynchronously
+	// with zero per-frame GetDeviceRemovedReason() driver calls.
+	if (gpuLost.load(std::memory_order_acquire))
+		return DXGI_ERROR_DEVICE_REMOVED;
 
 	if (frameStarted) {
 		if (frameSlot == a_slot)
@@ -1576,6 +1938,7 @@ HRESULT CrossAdapterBridge::PrepareFrame(UINT a_slot)
 
 	// The display GPU finished reading this slot's staging area the last time round.
 	if (previous) {
+		lastConsumedWaitValue = (std::max)(lastConsumedWaitValue, previous);
 		hr = copyQueueA->Wait(consumedFenceA.get(), previous);
 		if (FAILED(hr)) {
 			Fail("copy queue Wait (consumed)", hr);
@@ -1705,6 +2068,9 @@ HRESULT CrossAdapterBridge::TransferGroup(ID3D12Fence* a_producerFenceA, UINT64 
 		return hr;
 
 	// The game's D3D11 work that produced these lanes, as of the hook that just ran.
+	if (lastProducerFenceA.get() != a_producerFenceA)
+		lastProducerFenceA.copy_from(a_producerFenceA);
+	lastProducerValue = (std::max)(lastProducerValue, a_producerValue);
 	hr = copyQueueA->Wait(a_producerFenceA, a_producerValue);
 	if (FAILED(hr)) {
 		Fail("copy queue Wait (producer)", hr);
@@ -1764,6 +2130,9 @@ HRESULT CrossAdapterBridge::Transfer(ID3D12Fence* a_producerFenceA, UINT64 a_pro
 
 	// The finished frame is only final now. A frame whose early hooks did not run also copies
 	// its remaining lanes here, so the transport never depends on them having run.
+	if (lastProducerFenceA.get() != a_producerFenceA)
+		lastProducerFenceA.copy_from(a_producerFenceA);
+	lastProducerValue = (std::max)(lastProducerValue, a_producerValue);
 	hr = copyQueueA->Wait(a_producerFenceA, a_producerValue);
 	if (FAILED(hr)) {
 		Fail("copy queue Wait (producer)", hr);
@@ -2042,9 +2411,10 @@ HRESULT CrossAdapterBridge::UnpackGroup(UINT a_slot, UINT64 a_frame, LaneTiming 
 
 HRESULT CrossAdapterBridge::BeginUnpack(UINT a_slot, UINT64 a_frame)
 {
-	// Disabled per-frame device-removed polling (kept in Fail, OnProcessExit and Shutdown).
-	// if (!CheckDevices())
-	// 	return DXGI_ERROR_DEVICE_REMOVED;
+	// Event-driven TDR detection (watchA/watchB UINT64_MAX fence callbacks) sets gpuLost asynchronously
+	// with zero per-frame GetDeviceRemovedReason() driver calls.
+	if (gpuLost.load(std::memory_order_acquire))
+		return DXGI_ERROR_DEVICE_REMOVED;
 	const UINT64 frame = a_frame;
 	if (unpackStarted) {
 		if (unpackFrame == frame)
@@ -2080,6 +2450,7 @@ HRESULT CrossAdapterBridge::BeginUnpack(UINT a_slot, UINT64 a_frame)
 	// by now from the CPU's side: FFX's Present for the previous frame waited for that
 	// frame's interpolation before this frame's hooks could run. This keeps it explicit.
 	if (displayDoneFenceB && slotDisplayDone[a_slot]) {
+		lastDisplayDoneWaitValue = (std::max)(lastDisplayDoneWaitValue, slotDisplayDone[a_slot]);
 		hr = copyQueueB->Wait(displayDoneFenceB.get(), slotDisplayDone[a_slot]);
 		if (FAILED(hr)) {
 			Fail("unpack queue Wait (display list)", hr);
@@ -2821,6 +3192,12 @@ void CrossAdapterBridge::Shutdown() noexcept
 	}
 	active = false;
 	asyncUnpack = true;
+	StopDeviceRemovedWatch(watchA);
+	StopDeviceRemovedWatch(watchB);
+	lastProducerFenceA = nullptr;
+	lastProducerValue = 0;
+	lastConsumedWaitValue = 0;
+	lastDisplayDoneWaitValue = 0;
 	ResetUpsampler();
 	// The render GPU's heaps on the display GPU's VRAM blocks go first, then the blocks: the lanes' own GPU
 	// upload heaps (D3D12 route), or the Vulkan side that owns them. Not while a GPU may still use them.

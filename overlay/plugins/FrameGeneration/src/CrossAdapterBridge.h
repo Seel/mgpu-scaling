@@ -159,13 +159,21 @@ public:
 	// B's side and FFX's Present run on the display thread (only changes log wording).
 	void SetDisplayThread(bool a_on) noexcept { displayThread.store(a_on, std::memory_order_relaxed); }
 
-	// Called first by OnProcessExit (process exit): stops the worker threads, so nothing uses the VRAM
-	// blocks while they are released. Returns true when every worker ended in time. Null by default.
-	using ExitCallback = bool (*)() noexcept;
+	// Called first by OnProcessExit (process exit or crash): stops the worker threads, so nothing uses
+	// the VRAM blocks while they are released. TransferThread and DisplayThread are reported separately
+	// so Side A's views (peerHeapA) can still be closed if the render GPU is idle while DisplayThread is
+	// stuck inside FFX's Present. Null by default.
+	struct ExitWorkers
+	{
+		bool transferStopped = true;
+		bool displayStopped = true;
+	};
+	using ExitCallback = ExitWorkers (*)() noexcept;
 	void SetExitCallback(ExitCallback a_callback) noexcept { exitCallback = a_callback; }
-	// Hooks the process exit (RtlExitUserProcess, TerminateProcess) so OnProcessExit, and with it the exit
-	// callback, runs before Windows ends the other threads. Installed for bDirectGPUCopy anyway; the display
-	// thread asks for it too. False (logged) when this Windows build cannot be hooked safely.
+	// Hooks process exit and unhandled crashes (RtlExitUserProcess, TerminateProcess, plus best-effort
+	// NtTerminateProcess, UnhandledExceptionFilter, ucrtbase!abort) so OnProcessExit runs before Windows
+	// tears the process down or a crash logger suspends threads. Installed for bDirectGPUCopy anyway; the
+	// display thread asks for it too. False (logged) when the required exit hooks cannot be installed safely.
 	bool HookProcessExit();
 
 	// The process is ending (OnProcessExit has started, on any thread): nothing may reach either GPU any
@@ -303,18 +311,20 @@ public:
 		return std::unique_lock<std::recursive_timed_mutex>(frameMutex);
 	}
 
-	// Process exit (hooked ExitProcess / TerminateProcess, any thread, before any driver unloads). Once:
+	// Process exit or unhandled crash (hooked exit/crash paths, any thread, before any driver unloads).
+	// Once:
 	// 1. Exiting() turns true and the bridge refuses all work, so no thread submits anything to either GPU.
-	// 2. The display thread drops the frames it has not started and ends (the exit callback).
-	// 3. bDirectGPUCopy: waits (up to 2 s each) until the render GPU's copies into the display GPU's VRAM
-	//    blocks and the display GPU's reads of them have finished. Only when both GPUs are idle, nothing was
-	//    lost and no other thread is inside a frame: closes the render GPU's views, then frees the blocks.
-	//    Otherwise it releases nothing at all, not even the views: closing a view the render GPU's copy
-	//    engine may still write through is as unsafe as freeing a block under it. Windows frees everything
-	//    with the process (the singletons are never destroyed, so no destructor does it later).
-	// The first build had no such step: the destructors freed the blocks first, while the drivers were
-	// already unloading, and the PC hung on Alt+F4 (2026-11-08).
+	// 2. The worker threads drop unstarted work and end (the exit callback).
+	// 3. bDirectGPUCopy: drains the render GPU's copies into the display GPU's VRAM blocks (unblocking any
+	//    unflushed mid-frame producer/consumed fence wait if the game crashed before Present's Flush). As soon
+	//    as the render GPU is idle and healthy, closes the render GPU's views (peerHeapA) FIRST — breaking
+	//    the cross-GPU BAR link even if the display thread is stuck in FFX's Present. Only if the display GPU
+	//    is also idle and healthy does it then free the display GPU's VRAM blocks; otherwise the blocks are
+	//    left to Windows (safe once peerHeapA is closed).
 	void OnProcessExit(const char* a_why) noexcept;
+	// Stack-overflow-safe entry point: dispatches OnProcessExit onto a pre-created sleeping teardown thread
+	// with a fresh stack and waits for it (uses minimal stack on the crashing thread).
+	void OnProcessExitEmergency(const char* a_why) noexcept;
 
 private:
 	struct Lane
@@ -430,6 +440,19 @@ private:
 	void MarkGpuLost(const char* a_which, HRESULT a_reason) noexcept;
 	// Any of the direct copy's cross-GPU memory still exists (A's views, B's blocks or landing heaps, PeerCopy).
 	[[nodiscard]] bool HasDirectMemory() const noexcept;
+	// Event-driven GPU removal (TDR) detection: D3D12 signals every fence on a removed device to UINT64_MAX.
+	// Zero per-frame polling; fires asynchronously via Windows threadpool if either GPU resets.
+	struct DeviceRemovedWatch
+	{
+		winrt::com_ptr<ID3D12Fence> fence;
+		HANDLE event = nullptr;
+		HANDLE wait = nullptr;
+		CrossAdapterBridge* owner = nullptr;
+		const char* which = nullptr;
+	};
+	void StartDeviceRemovedWatch(DeviceRemovedWatch& a_watch, ID3D12Device* a_device, const char* a_which) noexcept;
+	void StopDeviceRemovedWatch(DeviceRemovedWatch& a_watch) noexcept;
+	static void CALLBACK OnDeviceRemovedWait(PVOID a_context, BOOLEAN a_timedOut) noexcept;
 
 	// The part of a_lane the frame in a_slot copies: its SetFrameExtent corner for a variable lane, else all.
 	// a_box is the corner; false when it is the whole lane.
@@ -462,6 +485,8 @@ private:
 	// Drops every lane's direct-copy resources: A's views first, then B's side. Only with the GPUs idle
 	// (or before any frame ran). a_leak: the GPUs may still use them, so nothing is released (A's views
 	// included); the lanes forget them and Windows frees them with the process.
+	void ReleaseDirectViewsA() noexcept;
+	void ReleaseDirectBlocksB() noexcept;
 	void ReleaseDirectLanes(bool a_leak = false) noexcept;
 	[[nodiscard]] const char* DirectRouteName() const noexcept;
 	// Set-up failure: system memory for the rest of the session, frame generation unaffected.
@@ -514,6 +539,8 @@ private:
 
 	winrt::com_ptr<ID3D12Device> deviceA;
 	winrt::com_ptr<ID3D12Device> deviceB;
+	DeviceRemovedWatch watchA;
+	DeviceRemovedWatch watchB;
 	winrt::com_ptr<ID3D11DeviceContext4> context11;
 
 	winrt::com_ptr<ID3D12CommandQueue> copyQueueA;
@@ -548,6 +575,14 @@ private:
 	// A signals, D3D11 waits. Same adapter.
 	winrt::com_ptr<ID3D12Fence> copyDoneFenceA;
 	winrt::com_ptr<ID3D11Fence> copyDoneFence11;
+
+	// Latest GPU-side waits submitted to copyQueueA / copyQueueB. Used only in OnProcessExit if the game
+	// crashed mid-frame (e.g. between PostAlpha's unflushed D3D11 Signal and Present's Flush) so we can
+	// CPU-signal an orphaned wait and drain the copy queues cleanly instead of timing out.
+	winrt::com_ptr<ID3D12Fence> lastProducerFenceA;
+	UINT64 lastProducerValue = 0;
+	UINT64 lastConsumedWaitValue = 0;
+	UINT64 lastDisplayDoneWaitValue = 0;
 
 	HANDLE fenceEvent = nullptr;  // marks an initialised bridge (WaitCpu uses one event per thread)
 
